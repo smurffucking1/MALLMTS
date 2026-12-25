@@ -267,7 +267,7 @@ const state = {
   // Per-chat brief routing: { [accountId]: { engine: 'web'|'api'|'local', profileId?, model? } }
   // Missing entry = inherit the global AI engine from state.ai.
   briefs: {},
-  handoff: { enabled: true, autoSwitch: true, autoSend: true, last: null, history: [] },
+  handoff: { enabled: false, autoSwitch: false, autoSend: false, last: null, history: [] },
 };
 let connectionKeyEnc = new Map(); // connection id -> base64 ciphertext for its API key
 
@@ -4131,7 +4131,7 @@ function runSmokeTest() {
 
       const hs = setHandoffSettings({ autoSend: false });
       ok = ok && hs.autoSend === false && handoffSnapshot().autoSend === false && Array.isArray(hs.limited);
-      setHandoffSettings({ autoSend: true });
+      setHandoffSettings({ autoSend: false });
       const prompt = composeHandoffPrompt({ fromName: 'Smoke A', brief: '- goal one', lastPrompt: 'Finish the report', file: 'C:\\tmp\\handoff.md' });
       ok = ok && prompt.includes('Model Multi handoff') && prompt.includes('- goal one')
         && prompt.includes('Finish the report') && prompt.includes('handoff.md') && prompt.includes('Smoke A');
@@ -4516,7 +4516,7 @@ function runSmokeTest() {
         limitedHidden: document.getElementById('handoff-limited')?.hidden === true,
         historyHidden: document.getElementById('handoff-history')?.hidden === true,
       })`);
-      ok = ok && handoffPane.visible && handoffPane.toggles === 3 && handoffPane.enabledChecked
+      ok = ok && handoffPane.visible && handoffPane.toggles === 3 && !handoffPane.enabledChecked
         && !handoffPane.runDisabled && handoffPane.hasLast && handoffPane.hasFolder
         && handoffPane.hasLimited && handoffPane.hasHistory
         && handoffPane.clearLimitsDisabled && handoffPane.clearHistoryDisabled
@@ -4524,8 +4524,8 @@ function runSmokeTest() {
       // Toggle persistence through the real preload bridge.
       const handoffBridge = await win.webContents.executeJavaScript(`(async () => {
         const before = await window.claudeMulti.getHandoff();
-        const after = await window.claudeMulti.setHandoff({ autoSend: false });
-        const restored = await window.claudeMulti.setHandoff({ autoSend: true });
+        const after = await window.claudeMulti.setHandoff({ autoSend: true });
+        const restored = await window.claudeMulti.setHandoff({ autoSend: false });
         const cleared = await window.claudeMulti.clearLimitFlags();
         const history = await window.claudeMulti.clearHandoffHistory();
         return {
@@ -4534,7 +4534,7 @@ function runSmokeTest() {
           clearedHistory: Array.isArray(history.history) && history.history.length === 0,
         };
       })()`);
-      ok = ok && handoffBridge.before === true && handoffBridge.off === false && handoffBridge.on === true
+      ok = ok && handoffBridge.before === false && handoffBridge.off === true && handoffBridge.on === false
         && handoffBridge.dir.startsWith(SMOKE_DIR) && handoffBridge.clearedLimited && handoffBridge.clearedHistory;
       if (capture) await captureShell('tools-handoff');
 

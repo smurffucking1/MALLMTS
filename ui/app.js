@@ -1190,9 +1190,9 @@ function openTools(initialTab = 'memory') {
   const enabledToggle = makeToggle('handoff-enabled', 'Watch open pages for usage limits and hand off automatically');
   const switchToggle = makeToggle('handoff-switch', 'Switch to the next profile that still has usage');
   const sendToggle = makeToggle('handoff-send', 'Send the continuation automatically (off: leave it in the chat box to review first)');
-  enabledToggle.input.checked = true;
-  switchToggle.input.checked = true;
-  sendToggle.input.checked = true;
+  enabledToggle.input.checked = false;
+  switchToggle.input.checked = false;
+  sendToggle.input.checked = false;
   const toggleList = document.createElement('div');
   toggleList.className = 'toggle-list';
   toggleList.append(enabledToggle.label, switchToggle.label, sendToggle.label);

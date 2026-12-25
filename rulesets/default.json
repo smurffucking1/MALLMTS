@@ -1,0 +1,52 @@
+{
+  "version": "1.0.0",
+  "id": "default",
+  "description": "API-key routing: health-aware fallback.",
+  "strategy": {
+    "type": "health-aware",
+    "stickyLimit": 3,
+    "healthThresholds": {
+      "nearLimitPct": 85,
+      "cooldownSeconds": 60
+    }
+  },
+  "providers": [
+    {
+      "provider": "openai",
+      "models": [
+        "gpt-4o-mini",
+        "gpt-4o"
+      ],
+      "apiKeyEnv": "OPENAI_API_KEY"
+    },
+    {
+      "provider": "anthropic",
+      "models": [
+        "claude-sonnet-4-6"
+      ],
+      "apiKeyEnv": "ANTHROPIC_API_KEY"
+    }
+  ],
+  "fallbackOrder": [
+    "openai",
+    "anthropic"
+  ],
+  "pricing": {
+    "gpt-4o-mini": {
+      "inputPer1M": 0.15,
+      "outputPer1M": 0.6
+    },
+    "gpt-4o": {
+      "inputPer1M": 2.5,
+      "outputPer1M": 10.0
+    },
+    "claude-sonnet-4-6": {
+      "inputPer1M": 3.0,
+      "outputPer1M": 15.0
+    }
+  },
+  "budget": {
+    "warnBurnRatePerMin": 0.5,
+    "hardStopUsdPerDay": 5.0
+  }
+}

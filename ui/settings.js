@@ -15,6 +15,8 @@ function openSettings() {
   let data = null;
   let tab = 'providers';
   let openId = '';
+  let rules = null; // last rulesets:list result
+  let editing = null; // { id, text } while the editor is open
 
   const close = () => {
     document.removeEventListener('keydown', onKey);
@@ -114,16 +116,58 @@ function openSettings() {
     if (state.platform !== 'linux') body.append(check('Open at login', data.prefs.openAtLogin, pref('openAtLogin')));
   }
 
+  async function loadRulesets() {
+    rules = await api.rulesetsList();
+    render();
+  }
+
+  function renderRulesets() {
+    const say = (text, failed = false) => { status.textContent = text; status.className = `tools-status ${failed ? 'error' : ''}`; };
+    body.append(h('div', { className: 'tools-row' }, button('Reload', () => loadRulesets())));
+    if (!rules) return;
+    if (rules.error) { say(rules.error, true); return; }
+    for (const item of rules.rulesets) {
+      const head = button('', () => {
+        editing = editing?.id === item.id ? null : { id: item.id, text: JSON.stringify(item.ruleset, null, 2) || '' };
+        render();
+      }, `provider-row${item.valid ? ' ok' : ''}`);
+      head.append(h('span', { textContent: item.id }), h('code', { textContent: item.file }),
+        h('small', { textContent: item.id === rules.activeId ? 'Active' : item.valid ? 'Valid' : 'Invalid' }));
+      body.append(head);
+      if (!item.valid) body.append(h('p', { className: 'tools-status error', textContent: item.errors.join('; ') }));
+      if (editing?.id !== item.id) continue;
+
+      const area = h('textarea', { className: 'modal-input ruleset-editor', value: editing.text, spellcheck: false, ariaLabel: `${item.id} JSON` });
+      area.addEventListener('input', () => { editing.text = area.value; });
+      const save = button('Save', async () => {
+        let parsed;
+        try { parsed = JSON.parse(area.value); } catch (error) { say(`Not valid JSON: ${error.message}`, true); return; }
+        const result = await api.rulesetsSave(item.id, parsed);
+        if (!result.ok) { say((result.errors || [result.error]).join('; '), true); return; }
+        await loadRulesets();
+        say('Ruleset saved.');
+      }, 'btn btn-primary');
+      const activate = button('Activate', async () => {
+        const result = await api.rulesetsSetActive(item.id);
+        if (!result.ok) { say(result.error, true); return; }
+        await loadRulesets();
+        say(`${item.id} is now active.`);
+      });
+      body.append(area, h('div', { className: 'tools-row' }, save, activate));
+    }
+  }
+
   function render() {
     const scroll = body.scrollTop;
     body.replaceChildren();
     for (const b of tabs.children) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
-    if (data) (tab === 'providers' ? renderProviders : renderGeneral)();
+    if (tab === 'rulesets') renderRulesets();
+    else if (data) (tab === 'providers' ? renderProviders : renderGeneral)();
     body.scrollTop = scroll;
   }
 
-  const tabs = h('div', { className: 'tools-tabs' }, ...[['providers', 'Providers & API keys'], ['general', 'General']].map(([id, label]) => {
-    const b = button(label, () => { tab = id; render(); }, 'tools-tab');
+  const tabs = h('div', { className: 'tools-tabs' }, ...[['providers', 'Providers & API keys'], ['general', 'General'], ['rulesets', 'Rulesets']].map(([id, label]) => {
+    const b = button(label, () => { tab = id; status.textContent = ''; if (id === 'rulesets' && !rules) loadRulesets(); render(); }, 'tools-tab');
     b.dataset.tab = id;
     return b;
   }));

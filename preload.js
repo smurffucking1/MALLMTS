@@ -9,6 +9,10 @@ function subscribe(channel, callback) {
 }
 
 contextBridge.exposeInMainWorld('claudeMulti', {
+  rulesetsList: () => ipcRenderer.invoke('rulesets:list'),
+  rulesetsGetActive: () => ipcRenderer.invoke('rulesets:getActive'),
+  rulesetsSetActive: (id) => ipcRenderer.invoke('rulesets:setActive', id),
+  rulesetsSave: (id, ruleset) => ipcRenderer.invoke('rulesets:save', id, ruleset),
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   providerSave: (id, input) => ipcRenderer.invoke('providers:save', id, input),
   providerRemove: (id) => ipcRenderer.invoke('providers:remove', id),

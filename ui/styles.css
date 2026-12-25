@@ -1544,3 +1544,5 @@ body[data-platform="darwin"] header#topbar { padding-left: 84px; }
 header#topbar .topbar-text { width: auto; padding: 0 10px; font-size: 12px; }
 header#topbar .topbar-btn[aria-pressed="true"] { background: var(--accent-soft); }
 @media (max-width: 1000px) { .home-grid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); } }
+
+.ruleset-editor { width: 100%; min-height: 240px; resize: vertical; font-family: ui-monospace, Consolas, monospace; font-size: 12px; white-space: pre; }

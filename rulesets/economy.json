@@ -1,0 +1,27 @@
+{
+  "version": "1.0.0",
+  "id": "economy",
+  "description": "Cheapest-first round-robin.",
+  "strategy": {
+    "type": "round-robin",
+    "stickyLimit": 1
+  },
+  "providers": [
+    {
+      "provider": "openai",
+      "models": [
+        "gpt-4o-mini"
+      ],
+      "apiKeyEnv": "OPENAI_API_KEY"
+    }
+  ],
+  "fallbackOrder": [
+    "openai"
+  ],
+  "pricing": {
+    "gpt-4o-mini": {
+      "inputPer1M": 0.15,
+      "outputPer1M": 0.6
+    }
+  }
+}

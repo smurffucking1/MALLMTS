@@ -58,6 +58,12 @@ There is no build step - `npm start` launches Electron directly. `npm run smoke`
 
 **Home** (shown at launch) lists accounts six to a row, with search, website and status filters, and pages of 60. **History** lists recent handoffs. Both are temporary views: opening an account or pressing Escape closes them. They read the existing `id`, `name`, `color` and `service` fields; the storage format and session partitions are unchanged.
 
+## Rulesets
+
+Settings → Rulesets lists the JSON files in `rulesets/`, shows validation errors, and lets you edit, save and activate them. To add one, copy `rulesets/default.json` to a new file, give it a unique `id`, and press Reload. `rulesets/schema.json` describes the shape: `version` (semver), `id`, `description`, `strategy` (`fill-first`, `round-robin`, `health-aware`, `quota-aware` or `random`), `providers` (`provider` and `models`), `fallbackOrder` (declared providers only), `pricing` (USD per million tokens) and `budget`. The active id is kept in `ruleset-active.json` in the user-data folder.
+
+The app currently uses `providers` (chat model picker) and `pricing` (cost estimates). `strategy`, `fallbackOrder`, `budget`, `pacing` and `apiKeyEnv` are stored and checked but **nothing acts on them**. API keys come from Settings or the standard environment variables. Check prices against each provider; they go stale.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |

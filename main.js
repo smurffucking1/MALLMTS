@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { createStore } = require('./providers');
+const rulesets = require('./src/rulesets/loader');
 
 const providerStore = createStore({ dir: () => app.getPath('userData'), safeStorage });
 const DEFAULT_PREFS = { hideSnow: true, startMaximized: false, openAtLogin: false };
@@ -3781,6 +3782,14 @@ function registerIpc() {
     ai: { providerRef: state.ai.providerRef || '', model: state.ai.model },
   });
   handle('settings:get', settings);
+  const rulesetList = () => ({
+    activeId: rulesets.getActive()?.id || null,
+    rulesets: rulesets.loadAll().map(({ file, id, ruleset, valid, errors }) => ({ file: path.basename(file), id, ruleset, valid, errors })),
+  });
+  handle('rulesets:list', rulesetList);
+  handle('rulesets:getActive', () => rulesets.getActive());
+  handle('rulesets:setActive', (id) => ({ ok: true, ruleset: rulesets.setActive(id) }));
+  handle('rulesets:save', (id, ruleset) => rulesets.save(id, ruleset));
   handle('providers:save', (id, input) => ({ ok: true, id: providerStore.save(id, input) }));
   handle('providers:remove', (id) => {
     providerStore.remove(id);
@@ -4603,6 +4612,7 @@ if (!gotLock) {
 
   app.whenReady().then(async () => {
     await loadState();
+    rulesets.configure({ activePath: path.join(app.getPath('userData'), 'ruleset-active.json') });
     registerIpc();
     buildMenu();
     bringUpUi();

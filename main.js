@@ -1328,6 +1328,9 @@ function activateAccount(id) {
   state.activeId = account.id;
   saveState();
   ensureView(account);
+  // Opening an account closes Home / History / chat, including via Ctrl+1-9.
+  shellViewOpen = false;
+  if (shellAlive()) win.webContents.send('view:account-opened');
   showActiveView();
   broadcastState();
   buildMenu();
@@ -4396,7 +4399,9 @@ function runSmokeTest() {
       }
       views.delete(fallbackId);
       fallbackView.webContents.close();
+      setShellView(true);
       activateAccount(activeId);
+      ok = ok && !shellViewOpen && attachedViews.has(activeId); // Home must not cover the account
       await removeAccount(activeId);
       ok = ok && state.activeId === fallbackId && views.has(fallbackId) && attachedViews.has(fallbackId);
       ok = ok && state.accounts.length === 1 && !views.has(activeId);

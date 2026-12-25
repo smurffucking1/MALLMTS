@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'; object-src 'none'; base-uri 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Model Multi</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header id="topbar" role="banner">
+    <div class="topbar-inner" style="padding-left: var(--topbar-left-padding, 16px); padding-right: var(--topbar-right-padding, 16px);">
+      <div class="topbar-brand" style="left: var(--topbar-left-padding, 16px);">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M12 2.5v19M2.5 12h19M5.3 5.3l13.4 13.4M18.7 5.3 5.3 18.7"
+                stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+        <span>Model <span>Multi</span></span>
+      </div>
+      <div class="topbar-menus" style="margin-left: auto;">
+        <button class="top-menu-btn top-menu-btn-file" role="menuitem" type="button" aria-label="File">File</button>
+        <button class="top-menu-btn top-menu-btn-edit" role="menuitem" type="button" aria-label="Edit">Edit</button>
+        <button class="top-menu-btn top-menu-btn-view" role="menuitem" type="button" aria-label="View">View</button>
+        <button class="top-menu-btn top-menu-btn-tools" role="menuitem" type="button" aria-label="Tools">Tools</button>
+        <button class="top-menu-btn top-menu-btn-accounts" role="menuitem" type="button" aria-label="Accounts">Accounts</button>
+      </div>
+      <div class="topbar-right" style="margin-left: auto;">
+        <button id="topbar-add-account" class="topbar-btn" type="button" aria-label="Add account">+</button>
+        <button id="topbar-theme" class="topbar-btn" type="button" aria-label="Switch theme">◐</button>
+        <button id="topbar-collapse" class="topbar-btn" type="button" aria-label="Collapse sidebar">«</button>
+        <button id="topbar-settings" class="topbar-btn" type="button" aria-label="Settings" title="Settings (Ctrl+,)">⚙</button>
+      </div>
+    </div>
+  </header>
+
+  <aside id="sidebar" class="sidebar" aria-label="Accounts">
+    <header class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none">
+          <path d="M12 2.5v19M2.5 12h19M5.3 5.3l13.4 13.4M18.7 5.3 5.3 18.7"
+                stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>Model <span>Multi</span></h1>
+        <p>One window · many models</p>
+      </div>
+    </header>
+
+    <nav id="account-list" class="accounts" aria-label="Saved accounts"></nav>
+
+    <button id="add-account" class="add-btn" type="button">
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+      <span>Add account</span>
+    </button>
+
+    <p class="shortcut-hint">Ctrl+1–9 switch · Ctrl+T add</p>
+
+    <footer class="sidebar-foot">
+      <span class="foot-hint">Accounts stay signed in</span>
+      <button id="tools-btn" class="icon-btn" type="button" aria-label="Memory brief &amp; tools" title="Memory brief &amp; tools">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M6.2 2.6a3 3 0 0 0-3 3c0 .5.1.9.3 1.3A2.4 2.4 0 0 0 4 11.7a2.6 2.6 0 0 0 3.6 1.6V3.1a2.4 2.4 0 0 0-1.4-.5Zm3.6 0a3 3 0 0 1 3 3c0 .5-.1.9-.3 1.3a2.4 2.4 0 0 1-.5 4.8 2.6 2.6 0 0 1-3.6 1.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+        </svg>
+      </button>
+      <button id="theme-toggle" class="icon-btn" type="button" aria-label="Switch theme" title="Switch theme"></button>
+      <button id="collapse" class="icon-btn" type="button" aria-label="Collapse sidebar">
+        <svg class="collapse-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M9.5 4 5.5 8l4 4" stroke="currentColor" stroke-width="1.6"
+                stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+        </svg>
+      </button>
+    </footer>
+  </aside>
+
+  <main id="empty" class="empty">
+    <div class="empty-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none">
+        <path d="M12 2.5v19M2.5 12h19M5.3 5.3l13.4 13.4M18.7 5.3 5.3 18.7"
+              stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+      </svg>
+    </div>
+    <h2>Every model, one window</h2>
+    <p>Keep Claude, DeepSeek, ChatGPT, Gemini and other AI accounts signed in at the same time. Each profile gets its own private session and website, so switching is one click — and usage-limit handoffs keep the work moving.</p>
+    <button id="empty-add" class="btn btn-primary btn-lg" type="button">Add your first account</button>
+  </main>
+
+  <div id="modal-root"></div>
+
+  <script src="app.js"></script>
+  <script src="settings.js"></script>
+</body>
+</html>

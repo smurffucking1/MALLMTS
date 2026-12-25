@@ -1,0 +1,16 @@
+{
+  "name": "claude-multi",
+  "productName": "Claude Multi",
+  "version": "1.0.0",
+  "private": true,
+  "description": "All your AI chat accounts (Claude, DeepSeek, ChatGPT, Gemini and more) in one window, each with its own isolated session, auto usage-limit handoff and DeepSeek-website summariser.",
+  "main": "main.js",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "smoke": "electron . --smoke-test"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2"
+  }
+}

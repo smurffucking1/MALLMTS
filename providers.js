@@ -56,7 +56,7 @@ const CUSTOM = (id, label) => P(id, label, L, [], '', {
 
 const mask = (value) => (value.length > 8 ? `••••${value.slice(-4)}` : '••••');
 
-function createStore({ dir, safeStorage, env = process.env }) {
+function createStore({ dir, safeStorage, env = process.env, onUsage = () => {} }) {
   const file = () => path.join(dir(), 'provider-credentials.json');
 
   function read() {
@@ -213,8 +213,10 @@ function createStore({ dir, safeStorage, env = process.env }) {
       if (!model) throw new Error('Pick or type a model first');
       const req = request(id);
       const messages = [{ role: 'user', content: 'Reply with OK.' }];
-      if (req.format === 'anthropic') await call(req, '/messages', { model, messages, max_tokens: 5 });
-      else await call(req, '/chat/completions', { model, messages });
+      const reply = req.format === 'anthropic'
+        ? await call(req, '/messages', { model, messages, max_tokens: 5 })
+        : await call(req, '/chat/completions', { model, messages });
+      onUsage({ provider: id, model, usage: reply?.usage });
       result = { ok: true, message: `Connected (${model})` };
     } catch (error) {
       result = { ok: false, message: error.message };

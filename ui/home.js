@@ -5,11 +5,8 @@
 (() => {
   const PAGE_SIZE = 60; // 10 rows of 6
   const root = document.getElementById('home');
-  const buttons = {
-    home: document.getElementById('topbar-home'),
-    history: document.getElementById('topbar-history'),
-  };
-  let view = null; // 'home' | 'history' | null
+  const views = {}; // name -> { button, build(root), refresh?() }
+  let view = null; // name of the open view, or null
   let query = '';
   let service = '';
   let health = '';
@@ -134,22 +131,29 @@
   function show(next) {
     view = next;
     root.hidden = !view;
-    for (const [id, node] of Object.entries(buttons)) node.setAttribute('aria-pressed', String(id === view));
+    for (const [id, entry] of Object.entries(views)) entry.button.setAttribute('aria-pressed', String(id === view));
     api.setShellView(Boolean(view));
     if (!view) return;
     place();
-    if (view === 'home') buildHome(); else buildHistory();
+    views[view].build(root);
   }
 
   function refresh() {
     if (!view) return;
     place();
-    if (view === 'home') drawGrid();
+    views[view].refresh?.();
   }
 
-  for (const [id, node] of Object.entries(buttons)) {
-    node.addEventListener('click', () => show(view === id ? null : id));
+  // Other scripts add their own temporary views here.
+  function register(name, entry) {
+    views[name] = entry;
+    entry.button.addEventListener('click', () => show(view === name ? null : name));
   }
+
+  window.shellViews = { register, current: () => view };
+  register('home', { button: document.getElementById('topbar-home'), build: buildHome, refresh: drawGrid });
+  register('history', { button: document.getElementById('topbar-history'), build: buildHistory });
+
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && view && !document.querySelector('.modal-overlay')) show(null);
   });

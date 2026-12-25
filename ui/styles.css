@@ -1546,3 +1546,8 @@ header#topbar .topbar-btn[aria-pressed="true"] { background: var(--accent-soft);
 @media (max-width: 1000px) { .home-grid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); } }
 
 .ruleset-editor { width: 100%; min-height: 240px; resize: vertical; font-family: ui-monospace, Consolas, monospace; font-size: 12px; white-space: pre; }
+
+.usage-stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin: 16px 0; }
+.usage-stats dt { color: var(--muted); font-size: 12px; }
+.usage-stats dd { margin: 2px 0 0; font-size: 18px; }
+.usage-spark { width: 100%; max-width: 720px; height: 80px; color: var(--accent); border-bottom: 1px solid var(--line); }

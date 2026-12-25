@@ -9,8 +9,29 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { createStore } = require('./providers');
 const rulesets = require('./src/rulesets/loader');
+const UsageTracker = require('./src/usage/tracker');
 
-const providerStore = createStore({ dir: () => app.getPath('userData'), safeStorage });
+const providerStore = createStore({
+  dir: () => app.getPath('userData'), safeStorage,
+  onUsage: (event) => recordUsage({ ...event, source: 'provider-test' }),
+});
+let usageTracker = null; // created once userData is final
+
+// Logs one official API call. Never lets bookkeeping break the call itself.
+function recordUsage({ provider, model, usage, source }) {
+  if (!usageTracker) return null;
+  try {
+    const { inputTokens, outputTokens } = UsageTracker.tokensFrom(usage);
+    const costUsd = Number.isFinite(usage?.cost) ? usage.cost
+      : UsageTracker.costFromPricing(model, inputTokens, outputTokens, rulesets.getActive()?.pricing);
+    const event = usageTracker.record({ provider, model, inputTokens, outputTokens, costUsd, source });
+    if (shellAlive()) win.webContents.send('usage:record', event);
+    return event;
+  } catch (error) {
+    console.error('Could not record usage:', error.message);
+    return null;
+  }
+}
 const DEFAULT_PREFS = { hideSnow: true, startMaximized: false, openAtLogin: false };
 
 // Chat sites that can be added as profiles. `domains` are the cookie domains
@@ -1767,7 +1788,9 @@ async function providerBrief(text, id, model) {
       if (req.secret) detail = detail.split(req.secret).join('••••');
       return { error: apiErrorText(response.status, detail, req.secret, req.base, { id }) };
     }
-    const brief = extractBriefText(req.format, await response.json());
+    const data = await response.json();
+    recordUsage({ provider: id, model, usage: data.usage, source: 'summariser' });
+    const brief = extractBriefText(req.format, data);
     return brief ? { brief, model } : { error: 'endpoint returned an empty response' };
   } catch (error) {
     return { error: `request failed: ${error.message}` };
@@ -1813,6 +1836,7 @@ async function apiBrief(text) {
       return { error: apiErrorText(response.status, detail, apiKey, resolvedBase, provider) };
     }
     const data = await response.json();
+    recordUsage({ provider: provider?.id || hostOf(resolvedBase), model, usage: data.usage, source: 'summariser' });
     const content = extractBriefText(format, data);
     if (typeof content !== 'string' || !content.trim()) return { error: 'endpoint returned an empty response' };
     const label = /opencode\.ai/i.test(resolvedBase) ? `${model} · OpenCode` : model;
@@ -3782,6 +3806,9 @@ function registerIpc() {
     ai: { providerRef: state.ai.providerRef || '', model: state.ai.model },
   });
   handle('settings:get', settings);
+  handle('usage:record', (event) => usageTracker.record(event));
+  handle('usage:summary', (options) => usageTracker.summary(options || {}));
+  handle('usage:sparkline', (options) => usageTracker.sparkline(options || {}));
   const rulesetList = () => ({
     activeId: rulesets.getActive()?.id || null,
     rulesets: rulesets.loadAll().map(({ file, id, ruleset, valid, errors }) => ({ file: path.basename(file), id, ruleset, valid, errors })),
@@ -4613,6 +4640,7 @@ if (!gotLock) {
   app.whenReady().then(async () => {
     await loadState();
     rulesets.configure({ activePath: path.join(app.getPath('userData'), 'ruleset-active.json') });
+    usageTracker = new UsageTracker(path.join(app.getPath('userData'), 'usage.json'));
     registerIpc();
     buildMenu();
     bringUpUi();

@@ -64,6 +64,10 @@ Settings → Rulesets lists the JSON files in `rulesets/`, shows validation erro
 
 The app currently uses `providers` (chat model picker) and `pricing` (cost estimates). `strategy`, `fallbackOrder`, `budget`, `pacing` and `apiKeyEnv` are stored and checked but **nothing acts on them**. API keys come from Settings or the standard environment variables. Check prices against each provider; they go stale.
 
+## Usage
+
+The top bar shows tokens used on official API calls in the last 24 hours (connection tests, API summaries and API chat). Click it for requests, cost and an hourly sparkline. Web-session chats are not counted. Cost is an estimate from the active ruleset's `pricing`; models without a price count as $0. Events are stored in `usage.json` in the user-data folder (newest 50,000).
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |

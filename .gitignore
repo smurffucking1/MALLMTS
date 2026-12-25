@@ -8,3 +8,9 @@ provider-credentials.json
 Partitions/
 *login*.json
 cookies*.txt
+*.key
+session-partitions/
+usage.json
+usage.json.*
+chat-history.json
+chat-history.json.*

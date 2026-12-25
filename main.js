@@ -7,16 +7,69 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { createStore } = require('./providers');
+const { createStore, PROVIDERS } = require('./providers');
 const rulesets = require('./src/rulesets/loader');
 const UsageTracker = require('./src/usage/tracker');
+const ChatHistory = require('./src/chat/history');
+const { streamChat } = require('./src/chat/openai');
 
 const providerStore = createStore({
   dir: () => app.getPath('userData'), safeStorage,
   onUsage: (event) => recordUsage({ ...event, source: 'provider-test' }),
 });
 let usageTracker = null; // created once userData is final
+let chatHistory = null;
+const busyChats = new Set();
 
+// Key from Settings / environment, else the older summariser key for api.openai.com.
+function chatRequest(provider) {
+  try {
+    return providerStore.request(provider);
+  } catch (error) {
+    if (provider === 'openai' && state.ai.apiKey && hostOf(state.ai.baseUrl) === 'api.openai.com') {
+      return { base: 'https://api.openai.com/v1', format: 'openai', secret: state.ai.apiKey,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${state.ai.apiKey}` } };
+    }
+    throw error;
+  }
+}
+
+function chatProviders() {
+  return (rulesets.getActive()?.providers || []).map(({ provider, models }) => {
+    const definition = PROVIDERS.find((p) => p.id === provider);
+    const supported = definition ? definition.format === 'openai' && !definition.storeOnly : /^custom-/.test(provider);
+    return { provider, models, supported };
+  });
+}
+
+async function sendChat({ sessionId, provider, model, prompt } = {}) {
+  const text = String(prompt || '').trim();
+  if (!text || !model) return { ok: false, error: 'Choose a model and type a message' };
+  if (!chatHistory.get(sessionId)) return { ok: false, error: 'Chat session not found' };
+  if (busyChats.has(sessionId)) return { ok: false, error: 'This chat is still replying' };
+  const request = chatRequest(provider); // throws before anything is saved
+  if (request.format !== 'openai') return { ok: false, error: `${provider} is not supported in API chat yet` };
+
+  const emit = (channel, payload) => { if (shellAlive()) win.webContents.send(channel, { sessionId, ...payload }); };
+  const record = (usage) => (usage ? recordUsage({ provider, model, usage, source: 'chat' }) : null);
+  busyChats.add(sessionId);
+  try {
+    const session = chatHistory.append(sessionId, { role: 'user', content: text });
+    const messages = session.messages.filter((m) => m.content).map(({ role, content }) => ({ role, content }));
+    const reply = await streamChat({ ...request, model, messages, onText: (delta) => emit('chat:chunk', { text: delta }) });
+    record(reply.usage);
+    chatHistory.append(sessionId, { role: 'assistant', content: reply.text, meta: { provider, model } });
+    emit('chat:done', { ok: true, usage: reply.usage });
+    return { ok: true };
+  } catch (error) {
+    record(error.usage);
+    chatHistory.append(sessionId, { role: 'assistant', content: error.partial || '', meta: { provider, model, error: error.message } });
+    emit('chat:done', { ok: false, error: error.message });
+    return { ok: false, error: error.message };
+  } finally {
+    busyChats.delete(sessionId);
+  }
+}
 // Logs one official API call. Never lets bookkeeping break the call itself.
 function recordUsage({ provider, model, usage, source }) {
   if (!usageTracker) return null;
@@ -3806,6 +3859,11 @@ function registerIpc() {
     ai: { providerRef: state.ai.providerRef || '', model: state.ai.model },
   });
   handle('settings:get', settings);
+  handle('chat:providers', () => chatProviders());
+  handle('chat:create', () => chatHistory.createSession());
+  handle('chat:send', (input) => sendChat(input));
+  handle('chat:sessions', () => chatHistory.all());
+  handle('chat:search', (query) => chatHistory.search(query));
   handle('usage:record', (event) => usageTracker.record(event));
   handle('usage:summary', (options) => usageTracker.summary(options || {}));
   handle('usage:sparkline', (options) => usageTracker.sparkline(options || {}));
@@ -4641,6 +4699,7 @@ if (!gotLock) {
     await loadState();
     rulesets.configure({ activePath: path.join(app.getPath('userData'), 'ruleset-active.json') });
     usageTracker = new UsageTracker(path.join(app.getPath('userData'), 'usage.json'));
+    chatHistory = new ChatHistory(path.join(app.getPath('userData'), 'chat-history.json'));
     registerIpc();
     buildMenu();
     bringUpUi();

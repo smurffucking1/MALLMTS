@@ -68,6 +68,16 @@ The app currently uses `providers` (chat model picker) and `pricing` (cost estim
 
 The top bar shows tokens used on official API calls in the last 24 hours (connection tests, API summaries and API chat). Click it for requests, cost and an hourly sparkline. Web-session chats are not counted. Cost is an estimate from the active ruleset's `pricing`; models without a price count as $0. Events are stored in `usage.json` in the user-data folder (newest 50,000).
 
+## API chat
+
+**New chat** in the top bar opens a chat that uses official API keys, saved in Settings → Providers or set as environment variables. It streams replies from OpenAI-compatible endpoints only; Anthropic appears in the picker as not yet supported. The picker lists the active ruleset's providers and models. API use is billed by the provider, separately from any chat subscription. History is searchable and stored unencrypted in `chat-history.json` in the user-data folder.
+
+## Scope
+
+In the app: isolated web sessions per account, the existing opt-in handoff (off by default), Home and History views, editable rulesets, API usage tracking, and API-key chat for OpenAI-compatible providers.
+
+Not in the app: limit-triggered rotation or routing engines, request pacing or per-account proxies, circuit breakers on web-session limits, Copy Token or bulk credential export, and headless driving of web logins in API chat.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |

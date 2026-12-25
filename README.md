@@ -54,6 +54,10 @@ There is no build step - `npm start` launches Electron directly. `npm run smoke`
 4. The app keeps only cookies for that profile's site, replaces its existing cookies for that site and reloads the page.
 5. **DeepSeek only:** DeepSeek decides whether you are signed in from `localStorage.userToken` as well as the `ds_session_id` cookie, and cookie exports never contain local storage. While still signed in at `chat.deepseek.com` in your normal browser, press F12 → **Console** (type `allow pasting` first if Chrome/Edge asks), run `copy(localStorage.getItem('userToken'))` — the console prints `undefined` after `copy()`, which is normal because `copy` has no return value; the token itself is on your clipboard. Then in Model Multi's **Login tokens** tab (with the DeepSeek profile active) click the box under **DeepSeek extra step**, press Ctrl+V and click **Apply browser local storage**. The profile navigates to `chat.deepseek.com` and should load signed in. (No console: DevTools → Application → Local Storage → `https://chat.deepseek.com`, copy the `userToken` value; or check your clipboard by running `copy(localStorage.getItem('userToken'))` and pasting somewhere safe.) If the site still shows signed out after both steps, make sure the cookie was imported too, then sign in once inside the profile.
 
+## Home and History
+
+**Home** (shown at launch) lists accounts six to a row, with search, website and status filters, and pages of 60. **History** lists recent handoffs. Both are temporary views: opening an account or pressing Escape closes them. They read the existing `id`, `name`, `color` and `service` fields; the storage format and session partitions are unchanged.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |

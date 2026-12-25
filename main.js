@@ -246,6 +246,7 @@ function cleanUserAgent() {
 
 let win = null;
 let modalOpen = false;
+let shellViewOpen = false;
 const views = new Map();
 const attachedViews = new Set();
 const configuredSessions = new Set();
@@ -1027,7 +1028,7 @@ function showActiveView() {
 
   // A shell dialog must stay above the account page, so the native view is
   // detached while a modal is open (native views always stack above the shell).
-  if (modalOpen) {
+  if (modalOpen || shellViewOpen) {
     for (const id of [...attachedViews]) {
       const view = views.get(id);
       if (view) win.contentView.removeChildView(view);
@@ -1050,6 +1051,12 @@ function showActiveView() {
       attachedViews.delete(id);
     }
   }
+}
+
+function setShellView(open) {
+  shellViewOpen = Boolean(open);
+  showActiveView();
+  return shellViewOpen;
 }
 
 function setModalOpen(open) {
@@ -1230,6 +1237,9 @@ function addAccount(name, service) {
   state.activeId = account.id;
   saveState();
   ensureView(account);
+  // Opening an account closes Home / History, including via Ctrl+1-9.
+  shellViewOpen = false;
+  if (shellAlive()) win.webContents.send('view:account-opened');
   showActiveView();
   broadcastState();
   buildMenu();
@@ -3810,6 +3820,7 @@ function registerIpc() {
   ipcMain.handle('accounts:activate', (_event, id) => activateAccount(id));
   ipcMain.handle('accounts:reload', (_event, id) => reloadAccount(id));
   ipcMain.handle('ui:modal-open', (_event, open) => setModalOpen(open));
+  ipcMain.handle('ui:shell-view', (_event, open) => setShellView(open));
   ipcMain.handle('ui:toggle-sidebar', () => toggleSidebar());
   ipcMain.handle('ui:open-external', (_event, url) => {
     if (typeof url === 'string' && /^https?:\/\//i.test(url)) shell.openExternal(url);

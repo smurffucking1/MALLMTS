@@ -1,0 +1,10 @@
+node_modules/
+.env
+.env.*
+*.log
+# Local credentials, session data and login exports
+state.json
+provider-credentials.json
+Partitions/
+*login*.json
+cookies*.txt

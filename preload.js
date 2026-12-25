@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('claudeMulti', {
   activateAccount: (id) => ipcRenderer.invoke('accounts:activate', id),
   reloadAccount: (id) => ipcRenderer.invoke('accounts:reload', id),
   setModalOpen: (open) => ipcRenderer.invoke('ui:modal-open', Boolean(open)),
+  setShellView: (open) => ipcRenderer.invoke('ui:shell-view', Boolean(open)),
+  onAccountOpened: (callback) => subscribe('view:account-opened', callback),
   toggleSidebar: () => ipcRenderer.invoke('ui:toggle-sidebar'),
   openExternal: (url) => ipcRenderer.invoke('ui:open-external', url),
   setTheme: (theme) => ipcRenderer.invoke('ui:set-theme', theme),

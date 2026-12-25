@@ -25,6 +25,8 @@
         <button class="top-menu-btn top-menu-btn-accounts" role="menuitem" type="button" aria-label="Accounts">Accounts</button>
       </div>
       <div class="topbar-right" style="margin-left: auto;">
+        <button id="topbar-home" class="topbar-btn topbar-text" type="button" aria-pressed="false">Home</button>
+        <button id="topbar-history" class="topbar-btn topbar-text" type="button" aria-pressed="false">History</button>
         <button id="topbar-add-account" class="topbar-btn" type="button" aria-label="Add account">+</button>
         <button id="topbar-theme" class="topbar-btn" type="button" aria-label="Switch theme">◐</button>
         <button id="topbar-collapse" class="topbar-btn" type="button" aria-label="Collapse sidebar">«</button>
@@ -87,9 +89,12 @@
     <button id="empty-add" class="btn btn-primary btn-lg" type="button">Add your first account</button>
   </main>
 
+  <section id="home" class="home" aria-label="Home" hidden></section>
+
   <div id="modal-root"></div>
 
   <script src="app.js"></script>
   <script src="settings.js"></script>
+  <script src="home.js"></script>
 </body>
 </html>

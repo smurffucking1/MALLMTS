@@ -11,7 +11,11 @@
   let service = '';
   let health = '';
   let page = 0;
-  let grid; let pager; let summary;
+  let group = '';
+  let groups = {}; // accountId -> group name
+  let synthetic = []; // in memory only: never saved, opened or routed
+  const selected = new Set();
+  let grid; let pager; let summary; let groupSelect; let bulk;
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -27,7 +31,23 @@
     return node;
   }
 
+  const groupOf = (account) => (account.synthetic ? account.group : groups[account.id] || '');
+
+  function makeSynthetic(count) {
+    const services = availableServices();
+    return Array.from({ length: count }, (_, i) => ({
+      id: `synthetic-${i + 1}`,
+      name: `Test account ${i + 1}`,
+      color: '#8a8a8a',
+      service: services[i % services.length].id,
+      synthetic: true,
+      group: i % 2 ? 'qa-fixtures' : '',
+      health: ['ready', 'ready', 'limited', 'error'][i % 4],
+    }));
+  }
+
   function healthOf(account) {
+    if (account.synthetic) return account.health;
     if ((statuses.get(account.id) || {}).error) return 'error';
     return limitedAccounts.has(account.id) ? 'limited' : 'ready';
   }
@@ -45,25 +65,62 @@
     const name = el('h3', '', account.name);
     name.title = account.name;
 
+    const badge = el('span', 'home-badge', svc.label);
+    node.append(avatar, name, badge);
+    if (groupOf(account)) node.append(el('p', '', `Group: ${groupOf(account)}`));
+    node.append(el('p', 'home-health', HEALTH_LABEL[state_]));
+
+    if (account.synthetic) {
+      node.append(el('p', 'home-synthetic', 'SYNTHETIC'));
+      return node;
+    }
+    const pick = el('input');
+    pick.type = 'checkbox';
+    pick.checked = selected.has(account.id);
+    pick.setAttribute('aria-label', `Select ${account.name}`);
+    pick.addEventListener('change', () => {
+      if (pick.checked) selected.add(account.id); else selected.delete(account.id);
+      drawBulk();
+    });
     const actions = el('div', 'home-card-actions');
     actions.append(
       button('Open', () => api.activateAccount(account.id), 'btn btn-primary'),
       button('Export login', () => exportLoginWithNotice(account.id)),
     );
-    node.append(avatar, name, el('p', '', svc.label), el('p', 'home-health', HEALTH_LABEL[state_]), actions);
+    node.prepend(pick);
+    node.append(actions);
     return node;
+  }
+
+  function drawBulk() {
+    bulk.hidden = !selected.size;
+    bulk.querySelector('span').textContent = `${plural(selected.size, 'account')} selected`;
+  }
+
+  function drawGroupOptions() {
+    const names = [...new Set([...state.accounts, ...synthetic].map(groupOf).filter(Boolean))].sort();
+    if (!names.includes(group)) group = '';
+    groupSelect.replaceChildren(new Option('All groups', ''), ...names.map((n) => new Option(n, n)));
+    groupSelect.value = group;
   }
 
   function drawGrid() {
     const needle = query.trim().toLowerCase();
-    const matches = state.accounts.filter((a) =>
-      (!needle || `${a.name} ${serviceMeta(a).label}`.toLowerCase().includes(needle))
-      && (!service || serviceMeta(a).id === service)
-      && (!health || healthOf(a) === health));
+    const known = new Set(state.accounts.map((a) => a.id));
+    for (const id of selected) if (!known.has(id)) selected.delete(id);
+    drawGroupOptions();
+    // Provider-first order; the sort is stable, so sidebar order holds within a provider.
+    const matches = [...state.accounts, ...synthetic]
+      .filter((a) => (!needle || `${a.name} ${serviceMeta(a).label} ${groupOf(a)}`.toLowerCase().includes(needle))
+        && (!service || serviceMeta(a).id === service)
+        && (!group || groupOf(a) === group)
+        && (!health || healthOf(a) === health))
+      .sort((x, y) => serviceMeta(x).label.localeCompare(serviceMeta(y).label));
     const pages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
     page = Math.min(page, pages - 1);
     const limited = state.accounts.filter((a) => limitedAccounts.has(a.id)).length;
-    summary.textContent = `${plural(state.accounts.length, 'account')}, ${limited} at a usage limit`;
+    summary.textContent = `${plural(state.accounts.length, 'account')}, ${limited} at a usage limit`
+      + (synthetic.length ? `, plus ${synthetic.length} synthetic` : '');
 
     grid.replaceChildren(...matches.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map(card));
     if (!matches.length) {
@@ -78,6 +135,7 @@
     prev.disabled = page === 0;
     next.disabled = page === pages - 1;
     pager.replaceChildren(prev, el('span', '', `Page ${page + 1} of ${pages}`), next);
+    drawBulk();
   }
 
   function select(label, options, value, onChange) {
@@ -97,18 +155,42 @@
     search.value = query;
     search.addEventListener('input', () => { query = search.value; page = 0; drawGrid(); });
 
+    groupSelect = select('Group', [['', 'All groups']], '', (v) => { group = v; });
     const tools = el('div', 'home-tools');
     tools.append(
       search,
       select('Website', [['', 'All websites'], ...availableServices().map((s) => [s.id, s.label])], service, (v) => { service = v; }),
+      groupSelect,
       select('Status', [['', 'Any status'], ...Object.entries(HEALTH_LABEL)], health, (v) => { health = v; }),
       button('Add account', () => openAdd(), 'btn btn-primary'),
+      select('Synthetic test accounts', [['0', 'No test rows'], ['100', '100 test rows'], ['500', '500 test rows']],
+        String(synthetic.length), (v) => { synthetic = makeSynthetic(Number(v)); }),
+    );
+
+    const groupName = el('input', 'modal-input');
+    groupName.placeholder = 'Group name (blank removes)';
+    groupName.setAttribute('aria-label', 'Group name');
+    bulk = el('div', 'home-tools');
+    bulk.append(
+      el('span'),
+      groupName,
+      button('Set group', async () => {
+        const result = await api.groupsAssign([...selected], groupName.value);
+        if (result.error) { summary.textContent = `Could not save the group: ${result.error}`; return; }
+        groups = result;
+        selected.clear();
+        drawGrid();
+      }),
+      button('Clear selection', () => { selected.clear(); drawGrid(); }),
     );
     summary = el('p', 'home-summary');
     grid = el('div', 'home-grid');
     pager = el('div', 'home-pager');
-    root.replaceChildren(el('h2', '', 'Accounts'), summary, tools, grid, pager);
+    root.replaceChildren(el('h2', '', 'Accounts'), summary, tools, bulk, grid, pager);
     drawGrid();
+    api.groupsGet().then((result) => {
+      if (!result.error) { groups = result; drawGrid(); }
+    });
   }
 
   async function buildHistory() {

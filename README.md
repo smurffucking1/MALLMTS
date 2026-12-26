@@ -58,6 +58,10 @@ There is no build step - `npm start` launches Electron directly. `npm run smoke`
 
 **Home** (shown at launch) lists accounts six to a row, with search, website and status filters, and pages of 60. **History** lists recent handoffs. Both are temporary views: opening an account or pressing Escape closes them. They read the existing `id`, `name`, `color` and `service` fields; the storage format and session partitions are unchanged.
 
+Accounts are ordered by website. Tick cards to put them in a group, then filter by group. Groups are stored in `account-groups.json` in the user-data folder, not in the account records, so `state.json` and older builds are unaffected.
+
+**Synthetic test accounts:** choose 100 or 500 test rows on Home to check the grid at scale. They are marked SYNTHETIC, have mixed simulated statuses, exist in memory only, and cannot be opened, exported or routed to.
+
 ## Rulesets
 
 Settings → Rulesets lists the JSON files in `rulesets/`, shows validation errors, and lets you edit, save and activate them. To add one, copy `rulesets/default.json` to a new file, give it a unique `id`, and press Reload. `rulesets/schema.json` describes the shape: `version` (semver), `id`, `description`, `strategy` (`fill-first`, `round-robin`, `health-aware`, `quota-aware` or `random`), `providers` (`provider` and `models`), `fallbackOrder` (declared providers only), `pricing` (USD per million tokens) and `budget`. The active id is kept in `ruleset-active.json` in the user-data folder.

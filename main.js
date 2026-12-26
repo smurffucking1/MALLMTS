@@ -9,6 +9,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { createStore, PROVIDERS } = require('./providers');
 const rulesets = require('./src/rulesets/loader');
+const accountGroups = require('./src/accounts-groups');
 const UsageTracker = require('./src/usage/tracker');
 const ChatHistory = require('./src/chat/history');
 const { streamChat } = require('./src/chat/openai');
@@ -3862,6 +3863,11 @@ function registerIpc() {
     ai: { providerRef: state.ai.providerRef || '', model: state.ai.model },
   });
   handle('settings:get', settings);
+  handle('groups:get', () => accountGroups.all());
+  handle('groups:assign', (ids, name) => {
+    const known = new Set(state.accounts.map((a) => a.id));
+    return accountGroups.assign((Array.isArray(ids) ? ids : []).filter((id) => known.has(id)), name);
+  });
   handle('chat:providers', () => chatProviders());
   handle('chat:create', () => chatHistory.createSession());
   handle('chat:send', (input) => sendChat(input));
@@ -4703,6 +4709,7 @@ if (!gotLock) {
   app.whenReady().then(async () => {
     await loadState();
     rulesets.configure({ activePath: path.join(app.getPath('userData'), 'ruleset-active.json') });
+    accountGroups.configure(path.join(app.getPath('userData'), 'account-groups.json'));
     usageTracker = new UsageTracker(path.join(app.getPath('userData'), 'usage.json'));
     chatHistory = new ChatHistory(path.join(app.getPath('userData'), 'chat-history.json'));
     registerIpc();

@@ -11,6 +11,9 @@ cookies*.txt
 *.key
 session-partitions/
 usage.json
+account-groups.json
+provider-credentials.json.*
+state.json.*
 usage.json.*
 chat-history.json
 chat-history.json.*

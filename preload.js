@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld('claudeMulti', {
   usageSummary: (options) => ipcRenderer.invoke('usage:summary', options),
   usageSparkline: (options) => ipcRenderer.invoke('usage:sparkline', options),
   onUsage: (callback) => subscribe('usage:record', callback),
+  groupsGet: () => ipcRenderer.invoke('groups:get'),
+  groupsAssign: (ids, name) => ipcRenderer.invoke('groups:assign', ids, name),
   chatProviders: () => ipcRenderer.invoke('chat:providers'),
   chatCreate: () => ipcRenderer.invoke('chat:create'),
   chatSend: (input) => ipcRenderer.invoke('chat:send', input),

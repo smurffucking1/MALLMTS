@@ -1536,6 +1536,10 @@ body[data-platform="darwin"] header#topbar { padding-left: 84px; }
 .home-card.limited .home-health, .home-card.error .home-health { color: var(--danger); }
 .home-card-actions { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 .home-card-actions .btn { padding: 5px 8px; font-size: 12px; }
+[hidden].home-tools { display: none; }
+.home-badge { align-self: flex-start; padding: 1px 6px; border-radius: 4px; background: var(--accent-soft); font-size: 11px; }
+.home-card > input { align-self: flex-end; }
+.home-card p.home-synthetic { font-weight: 700; letter-spacing: 0.04em; }
 .home-empty { grid-column: 1 / -1; color: var(--muted); }
 .home-pager { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 16px; }
 .home-pager[hidden] { display: none; }

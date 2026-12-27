@@ -390,3 +390,74 @@ test('usage tracker aggregates overall and per account with burn rate', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('usage tracker overview reports quota burn, burn-rate and budget warnings', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mallmts-overview-'));
+  const file = path.join(dir, 'usage.json');
+  try {
+    const tracker = new UsageTracker(file);
+    const base = Date.now();
+    // Account a: 300 tokens 10 min ago -> 5 tokens/min, well below quota.
+    tracker.record({ ts: base - 600000, provider: 'claude', model: 'web-session', accountId: 'a', inputTokens: 200, outputTokens: 100, costUsd: 0, source: 'web' });
+    // Account b: 500 tokens 30s ago -> 500 tokens/min; quota 1000 -> runs out in ~1h.
+    tracker.record({ ts: base - 30000, provider: 'deepseek', model: 'web-session', accountId: 'b', inputTokens: 300, outputTokens: 200, costUsd: 0, source: 'web' });
+    // Account c: 900 tokens 20 min ago -> 45 tokens/min; 90% of a 1000 quota used.
+    tracker.record({ ts: base - 1200000, provider: 'chatgpt', model: 'web-session', accountId: 'c', inputTokens: 500, outputTokens: 400, costUsd: 0, source: 'web' });
+    // API event in the last hour with cost: $0.6/hour = $0.01/min.
+    tracker.record({ ts: base - 60000, provider: 'openai', model: 'gpt-4o-mini', inputTokens: 100, outputTokens: 50, costUsd: 0.6, source: 'chat' });
+
+    // Generous quota and short warning horizons: nothing is burning too fast.
+    // tokens/min = tokens in the last hour / 60: a = 300/60 = 5, b = 500/60,
+    // c = 900/60 = 15.
+    const quiet = tracker.overview({ quotaTokens: 100000, quotaWindowHours: 24, warnBurnRatePerMin: 1, warnHours: 2, criticalHours: 1, now: base });
+    assert.equal(quiet.byAccount.length, 3);
+    assert.equal(quiet.warnings.length, 0, JSON.stringify(quiet.warnings));
+    const rowA = quiet.byAccount.find((r) => r.accountId === 'a');
+    assert.equal(rowA.tokensInWindow, 300);
+    assert.equal(rowA.usagePct, 0.3);
+    assert.equal(rowA.hoursToExhaust, Math.round(((100000 - 300) / 5 / 60) * 10) / 10);
+    const rowB = quiet.byAccount.find((r) => r.accountId === 'b');
+    assert.equal(rowB.usagePct, 0.5);
+    assert.equal(rowB.hoursToExhaust, Math.round(((100000 - 500) / (500 / 60) / 60) * 10) / 10);
+    assert.equal(rowB.hoursToExhaust, 199);
+
+    const loud = tracker.overview({ quotaTokens: 1000, quotaWindowHours: 24, warnBurnRatePerMin: 0.01, hardStopUsdPerDay: 0.5, now: base });
+    // b: 500/1000 used, average 500/60 tokens/min -> ~1h left -> critical burn.
+    // c: 90% of quota used and only ~0.1h left -> critical near-limit + fast.
+    // a: 30% used, ~2.3h left -> warning (> criticalHours 2, <= warnHours 6).
+    // Pool spend is $0.01/min (>= $0.01 warning) and $0.6 >= $0.5 hard stop.
+    const bWarn = loud.warnings.find((w) => w.accountId === 'b');
+    assert.equal(bWarn.level, 'critical');
+    assert.match(bWarn.message, /Burning fast/);
+    const cWarn = loud.warnings.find((w) => w.accountId === 'c');
+    assert.equal(cWarn.level, 'critical');
+    assert.match(cWarn.message, /Near estimated quota \(90% of the 24h window\)/);
+    assert.match(cWarn.message, /burning fast/);
+    const aWarn = loud.warnings.find((w) => w.accountId === 'a');
+    assert.equal(aWarn.level, 'warning');
+    assert.match(aWarn.message, /Burning fast.*2\.3h/);
+    assert.ok(loud.warnings.some((w) => w.scope === 'pool' && w.level === 'warning' && /burn-rate warning/.test(w.message)));
+    assert.ok(loud.warnings.some((w) => w.scope === 'pool' && w.level === 'critical' && /day ceiling/.test(w.message)));
+    assert.equal(loud.recent.length, 4);
+    assert.equal(loud.quotaTokens, 1000);
+
+    // No quota configured: rows keep their plain aggregate fields and only
+    // budget warnings can fire.
+    const plain = tracker.overview({ now: base });
+    assert.equal(plain.quotaTokens, 0);
+    assert.equal(plain.warnings.length, 0);
+    assert.equal(plain.byAccount.find((r) => r.accountId === 'b').usagePct, undefined);
+    // Window excludes older events: a 1-hour window drops the 20-minute old c?
+    // No: 20 minutes < 1 hour, so it stays; an event 5 hours old drops out.
+    tracker.record({ ts: base - 5 * 3600000, provider: 'claude', model: 'web-session', accountId: 'a', inputTokens: 1000, outputTokens: 0, costUsd: 0, source: 'web' });
+    const short = tracker.overview({ quotaTokens: 1000, quotaWindowHours: 1, now: base });
+    assert.equal(short.byAccount.find((r) => r.accountId === 'a').tokensInWindow, 300);
+    assert.equal(short.byAccount.find((r) => r.accountId === 'a').usagePct, 30);
+    const long = tracker.overview({ quotaTokens: 1000, quotaWindowHours: 24, now: base });
+    assert.equal(long.byAccount.find((r) => r.accountId === 'a').tokensInWindow, 1300);
+    assert.equal(long.byAccount.find((r) => r.accountId === 'a').usagePct, 130);
+    assert.ok(long.warnings.some((w) => w.accountId === 'a' && w.level === 'critical' && /used up/.test(w.message)));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

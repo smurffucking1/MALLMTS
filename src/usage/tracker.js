@@ -80,10 +80,13 @@ class UsageTracker {
       if (!e.accountId) continue;
       let row = map.get(e.accountId);
       if (!row) {
-        row = { accountId: e.accountId, requests: 0, requestsLastHour: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, lastAt: 0 };
+        row = { accountId: e.accountId, requests: 0, requestsLastHour: 0, hourTokens: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, lastAt: 0 };
         map.set(e.accountId, row);
       }
-      if (e.ts >= hourAgo) row.requestsLastHour += 1;
+      if (e.ts >= hourAgo) {
+        row.requestsLastHour += 1;
+        row.hourTokens += e.inputTokens + e.outputTokens;
+      }
       if (e.ts > row.lastAt) row.lastAt = e.ts;
       if (e.ts < sinceMs) continue;
       row.requests += 1;
@@ -91,7 +94,9 @@ class UsageTracker {
       row.outputTokens += e.outputTokens;
       row.costUsd += e.costUsd;
     }
-    return [...map.values()].sort((a, b) => b.requests - a.requests || a.accountId.localeCompare(b.accountId));
+    return [...map.values()]
+      .map(({ hourTokens, ...row }) => ({ ...row, tokensPerMin: hourTokens / 60 }))
+      .sort((a, b) => b.requests - a.requests || a.accountId.localeCompare(b.accountId));
   }
 
   // Total tokens for one account since an epoch timestamp (quota windows).
@@ -126,6 +131,77 @@ class UsageTracker {
       out[Math.min(count - 1, Math.floor(((e.ts - start) / span) * count))] += e.inputTokens + e.outputTokens;
     }
     return out;
+  }
+
+  // Dashboard snapshot for the usage view and burn-rate warnings: 24h
+  // aggregate, per-account rows with estimated quota use, recent events and
+  // warnings when an account or the pool is burning too fast.
+  overview({
+    sinceMs = Date.now() - 24 * HOUR,
+    quotaTokens = 0,
+    quotaWindowHours = 24,
+    warnBurnRatePerMin = 0,
+    hardStopUsdPerDay = 0,
+    nearLimitPct = 85,
+    warnHours = 6,
+    criticalHours = 2,
+    now = Date.now(),
+  } = {}) {
+    const summary = this.summary({ sinceMs });
+    const recent = this.recent({ limit: 100 });
+    const quota = num(quotaTokens);
+    const hours = num(quotaWindowHours) || 24;
+    const windowStart = now - hours * HOUR;
+    const warnings = [];
+    const budgetWarn = num(warnBurnRatePerMin);
+    if (budgetWarn > 0 && summary.costPerMin >= budgetWarn) {
+      warnings.push({
+        level: 'warning', scope: 'pool',
+        message: `API spend of $${summary.costPerMin.toFixed(4)}/min is above the ruleset's burn-rate warning of $${budgetWarn}/min.`,
+      });
+    }
+    const hardStop = num(hardStopUsdPerDay);
+    if (hardStop > 0 && summary.costUsd >= hardStop) {
+      warnings.push({
+        level: 'critical', scope: 'pool',
+        message: `API spend of $${summary.costUsd.toFixed(2)} in the window reached the ruleset's $${hardStop}/day ceiling.`,
+      });
+    }
+
+    const byAccount = this.byAccount({ sinceMs }).map((row) => {
+      if (quota <= 0) return row;
+      const tokensInWindow = this.tokensSince(row.accountId, windowStart);
+      const usagePct = Math.round((tokensInWindow / quota) * 1000) / 10;
+      const rate = row.tokensPerMin;
+      const remaining = Math.max(0, quota - tokensInWindow);
+      const hoursToExhaust = rate > 0 ? Math.round((remaining / rate / 60) * 10) / 10 : null;
+      const fast = hoursToExhaust !== null && hoursToExhaust <= warnHours;
+      const criticalFast = hoursToExhaust !== null && hoursToExhaust <= criticalHours;
+      if (usagePct >= 100) {
+        warnings.push({ level: 'critical', scope: 'account', accountId: row.accountId, message: `Estimated quota used up (${usagePct}% of the ${hours}h window).` });
+      } else if (usagePct >= nearLimitPct) {
+        warnings.push({
+          level: criticalFast ? 'critical' : 'warning', scope: 'account', accountId: row.accountId,
+          message: `Near estimated quota (${usagePct}% of the ${hours}h window)`
+            + (fast ? ` and burning fast: about ${hoursToExhaust}h left at the current rate.` : '.'),
+        });
+      } else if (criticalFast) {
+        warnings.push({ level: 'critical', scope: 'account', accountId: row.accountId, message: `Burning fast: at the current rate the estimated quota runs out in about ${hoursToExhaust}h.` });
+      } else if (fast) {
+        warnings.push({ level: 'warning', scope: 'account', accountId: row.accountId, message: `Burning fast: at the current rate the estimated quota runs out in about ${hoursToExhaust}h.` });
+      }
+      return { ...row, tokensInWindow, usagePct, hoursToExhaust };
+    });
+
+    return {
+      summary,
+      byAccount,
+      recent,
+      warnings,
+      quotaTokens: quota,
+      quotaWindowHours: hours,
+      generatedAt: now,
+    };
   }
 
   static costFromPricing(model, inputTokens, outputTokens, pricing) {

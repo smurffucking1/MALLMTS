@@ -16,7 +16,13 @@
   let routing = null; // latest routing snapshot from the main process
   let synthetic = []; // in memory only: never saved, opened or routed
   const selected = new Set();
-  let grid; let pager; let summary; let groupSelect; let bulk;
+  let grid; let pager; let summary; let groupSelect; let bulk; let notice;
+
+  function setNotice(text) {
+    if (!notice) return;
+    notice.textContent = text || '';
+    notice.hidden = !text;
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -117,6 +123,11 @@
     const actions = el('div', 'home-card-actions');
     actions.append(
       button('Open', () => api.activateAccount(account.id), 'btn btn-primary'),
+      button('Copy Token', async () => {
+        const result = await api.copyToken(account.id);
+        if (result?.ok) setNotice(`Copied ${result.label} for “${account.name}” to the clipboard.`);
+        else setNotice(`Copy Token failed for “${account.name}”: ${result?.error || 'unknown error'}`);
+      }),
       button('Export login', () => exportLoginWithNotice(account.id)),
     );
     if (row) {
@@ -198,7 +209,32 @@
     return node;
   }
 
+  async function runMassExport(ids) {
+    const result = await api.massExport(ids);
+    if (result?.canceled) return;
+    if (!result?.ok) {
+      setNotice(`Mass export failed: ${result?.error || 'unknown error'}`);
+      return;
+    }
+    const skipped = result.skipped?.length ? ` ${plural(result.skipped.length, 'account')} skipped (not signed in).` : '';
+    setNotice(`Exported ${plural(result.exported, 'login')} to ${result.path}.${skipped}`);
+  }
+
+  async function runMassImport() {
+    const result = await api.massImport();
+    if (result?.canceled) return;
+    if (!result?.ok) {
+      setNotice(`Mass import failed: ${result?.error || 'unknown error'}`);
+      return;
+    }
+    const names = (result.imported || []).map((item) => item.name).join(', ');
+    const failed = result.failed?.length ? ` ${result.failed.length} entries failed.` : '';
+    setNotice(`Mass imported ${plural(result.imported?.length || 0, 'login')} into new accounts: ${names}.${failed}`);
+    drawGrid();
+  }
+
   function buildHome() {
+    setNotice('');
     const search = el('input', 'modal-input');
     search.type = 'search';
     search.placeholder = 'Search accounts';
@@ -221,6 +257,9 @@
         summary.textContent = `Routed to “${pick.account.name}” with ${pick.strategy}${reason}.`;
       }),
       button('Add account', () => openAdd(), 'btn btn-primary'),
+      button('Select all', () => { for (const account of state.accounts) selected.add(account.id); drawGrid(); }),
+      button('Mass export all', () => runMassExport(state.accounts.map((a) => a.id))),
+      button('Mass import', runMassImport),
       select('Synthetic test accounts', [['0', 'No test rows'], ['100', '100 test rows'], ['500', '500 test rows']],
         String(synthetic.length), (v) => { synthetic = makeSynthetic(Number(v)); }),
     );
@@ -239,12 +278,16 @@
         selected.clear();
         drawGrid();
       }),
+      button('Mass export selected', () => runMassExport([...selected])),
       button('Clear selection', () => { selected.clear(); drawGrid(); }),
     );
     summary = el('p', 'home-summary');
+    notice = el('p', 'home-notice');
+    notice.hidden = true;
+    notice.setAttribute('role', 'status');
     grid = el('div', 'home-grid');
     pager = el('div', 'home-pager');
-    root.replaceChildren(el('h2', '', 'Accounts'), summary, tools, bulk, grid, pager);
+    root.replaceChildren(el('h2', '', 'Accounts'), summary, tools, bulk, notice, grid, pager);
     drawGrid();
     api.groupsGet().then((result) => {
       if (!result.error) { groups = result; drawGrid(); }

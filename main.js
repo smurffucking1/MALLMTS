@@ -174,6 +174,30 @@ function recordWebUsage(account, { inputText = '', outputText = '', source = 'we
   return event;
 }
 
+// Everything the usage view needs in one call: 24h aggregate, per-account
+// quota burn estimates, recent events and burn-rate warnings.
+function usageOverview() {
+  if (!usageTracker) return { error: 'Usage tracker is not ready.' };
+  const rs = rulesets.getActive();
+  const budget = rs?.budget || {};
+  const snap = router ? router.snapshot(state.accounts, rs, routingContext()) : null;
+  const data = usageTracker.overview({
+    sinceMs: Date.now() - 24 * 3600000,
+    quotaTokens: Number.isFinite(rs?.quota?.estimatedTokensPerAccount) ? rs.quota.estimatedTokensPerAccount : 0,
+    quotaWindowHours: Number.isFinite(rs?.quota?.windowHours) ? rs.quota.windowHours : 24,
+    warnBurnRatePerMin: Number.isFinite(budget.warnBurnRatePerMin) ? budget.warnBurnRatePerMin : 0,
+    hardStopUsdPerDay: Number.isFinite(budget.hardStopUsdPerDay) ? budget.hardStopUsdPerDay : 0,
+    nearLimitPct: snap?.nearLimitPct ?? 85,
+  });
+  const names = new Map(state.accounts.map((a) => [a.id, a.name]));
+  return {
+    ...data,
+    byAccount: data.byAccount.map((row) => ({ ...row, name: names.get(row.accountId) || 'Removed account' })),
+    recent: data.recent.map((e) => ({ ...e, accountName: e.accountId ? names.get(e.accountId) || 'Removed account' : '' })),
+    warnings: data.warnings.map((w) => (w.accountId ? { ...w, accountName: names.get(w.accountId) || w.accountId } : w)),
+  };
+}
+
 const DEFAULT_PREFS = { hideSnow: true, startMaximized: false, openAtLogin: false };
 
 // Chat sites that can be added as profiles. `domains` are the cookie domains
@@ -2423,11 +2447,53 @@ function evalInPage(webContents, code, timeoutMs = 20000) {
   });
 }
 
-async function exportAccountLogin(accountId, filePath) {
-  const account = state.accounts.find((a) => a.id === accountId);
-  if (!account) return { ok: false, error: 'Account not found.' };
-  const service = serviceFor(account);
+// Cookie names that usually carry a service's login token, checked in order
+// before falling back to any cookie whose name looks session-like.
+const SESSION_COOKIE_HINTS = {
+  claude: ['sessionKey'],
+  deepseek: ['ds_session_id'],
+  chatgpt: ['__Secure-next-auth.session-token', 'next-auth.session-token', 'oai-client-auth-session'],
+  gemini: ['__Secure-1PSID', '__Secure-3PSID', 'SID', 'HSID', 'SSID'],
+  grok: ['sso', 'sso-rw', '__Secure-next-auth.session-token'],
+  kimi: ['kimi-auth'],
+  qwen: ['token'],
+  perplexity: ['__Secure-next-auth.session-token'],
+  zai: ['token'],
+};
+// Sites that also keep their login token in localStorage (existing format
+// key: storage.localStorage.userToken).
+const STORAGE_TOKEN_KEYS = { deepseek: ['userToken'] };
+const GENERIC_TOKEN_COOKIE = /(session|token|auth|sid|jwt|api[_-]?key)/i;
 
+// Builds the exact existing login export shape. Keys are unchanged:
+// format, version, service, exportedAt, accountName, cookies[], storage.
+function buildLoginPayload(account, cookies, storage) {
+  const service = serviceFor(account);
+  return {
+    format: LOGIN_FORMAT,
+    version: LOGIN_VERSION,
+    service: service.id,
+    exportedAt: new Date().toISOString(),
+    accountName: account.name,
+    cookies: cookies.map((c) => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path || '/',
+      secure: Boolean(c.secure),
+      httpOnly: Boolean(c.httpOnly),
+      sameSite: c.sameSite || 'lax',
+      session: Boolean(c.session),
+      expirationDate: Number.isFinite(c.expirationDate) ? c.expirationDate : undefined,
+    })),
+    storage: storage || undefined,
+  };
+}
+
+// Reads the cookies (and, when the profile's page is loaded, its localStorage)
+// for one account in the existing login format.
+async function collectAccountLogin(account) {
+  const service = serviceFor(account);
   const ses = session.fromPartition(partitionFor(account));
   let cookies;
   try {
@@ -2461,6 +2527,16 @@ async function exportAccountLogin(accountId, filePath) {
     } catch { /* page not readable: cookies still export */ }
   }
 
+  return { ok: true, service, cookies, storage, payload: buildLoginPayload(account, cookies, storage) };
+}
+
+async function exportAccountLogin(accountId, filePath) {
+  const account = state.accounts.find((a) => a.id === accountId);
+  if (!account) return { ok: false, error: 'Account not found.' };
+  const service = serviceFor(account);
+  const collected = await collectAccountLogin(account);
+  if (!collected.ok) return collected;
+
   let target = typeof filePath === 'string' && filePath ? filePath : null;
   if (!target) {
     const safeName = account.name.replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '') || 'account';
@@ -2473,33 +2549,59 @@ async function exportAccountLogin(accountId, filePath) {
     target = result.filePath;
   }
 
-  const payload = {
-    format: LOGIN_FORMAT,
-    version: LOGIN_VERSION,
-    service: service.id,
-    exportedAt: new Date().toISOString(),
-    accountName: account.name,
-    cookies: cookies.map((c) => ({
-      name: c.name,
-      value: c.value,
-      domain: c.domain,
-      path: c.path || '/',
-      secure: Boolean(c.secure),
-      httpOnly: Boolean(c.httpOnly),
-      sameSite: c.sameSite || 'lax',
-      session: Boolean(c.session),
-      expirationDate: Number.isFinite(c.expirationDate) ? c.expirationDate : undefined,
-    })),
-    storage: storage || undefined,
-  };
-
   try {
-    fs.writeFileSync(target, JSON.stringify(payload, null, 2), 'utf8');
+    fs.writeFileSync(target, JSON.stringify(collected.payload, null, 2), 'utf8');
   } catch (error) {
     return { ok: false, error: `Could not write the file: ${error.message}` };
   }
 
-  return { ok: true, path: target, cookieCount: cookies.length, service: service.id, serviceLabel: service.label };
+  return { ok: true, path: target, cookieCount: collected.cookies.length, service: service.id, serviceLabel: service.label };
+}
+
+// Copy Token: copies the login token already stored for this account under
+// the existing format keys (session cookie or localStorage.userToken). When
+// no single token can be singled out, copies the whole existing login payload
+// JSON so it can be pasted straight back into Import login.
+async function copyAccountToken(accountId) {
+  const account = state.accounts.find((a) => a.id === accountId);
+  if (!account) return { ok: false, error: 'Account not found.' };
+  const service = serviceFor(account);
+  const collected = await collectAccountLogin(account);
+  if (!collected.ok) return collected;
+
+  // 1. localStorage token (existing key: storage.localStorage.userToken).
+  const storageEntries = collected.storage?.localStorage || {};
+  for (const key of STORAGE_TOKEN_KEYS[account.service] || []) {
+    const value = storageEntries[key];
+    if (typeof value === 'string' && value.trim()) {
+      clipboard.writeText(value);
+      return { ok: true, kind: 'storage', label: `${key} (local storage)`, key, service: service.id, length: value.length };
+    }
+  }
+
+  // 2. A known session cookie for this service, then any session-like cookie.
+  const byName = new Map(collected.cookies.map((c) => [c.name, c]));
+  let picked = null;
+  for (const name of SESSION_COOKIE_HINTS[account.service] || []) {
+    if (byName.has(name) && String(byName.get(name).value || '').trim()) { picked = byName.get(name); break; }
+  }
+  if (!picked) picked = collected.cookies.find((c) => GENERIC_TOKEN_COOKIE.test(c.name) && String(c.value || '').trim()) || null;
+  if (!picked && collected.cookies.length === 1) picked = collected.cookies[0];
+  if (picked) {
+    clipboard.writeText(picked.value);
+    return { ok: true, kind: 'cookie', label: `${picked.name} cookie`, key: picked.name, service: service.id, length: picked.value.length };
+  }
+
+  // 3. Several cookies and no obvious session cookie: copy the login payload.
+  const text = JSON.stringify(collected.payload, null, 2);
+  clipboard.writeText(text);
+  return {
+    ok: true,
+    kind: 'login',
+    label: `login payload (${collected.cookies.length} cookies)`,
+    service: service.id,
+    length: text.length,
+  };
 }
 
 function normalizeSameSite(value) {
@@ -2837,6 +2939,276 @@ async function applyBrowserStorage(accountId, input) {
     return { ok: false, error: `Could not save the browser local storage: ${error.message}` };
   }
   return { ok: true, keyCount, accountName: account.name, serviceLabel: service.label };
+}
+
+/* ------------------------------------------------------------------------ */
+/* Mass login import / export (existing format keys only)                   */
+/* ------------------------------------------------------------------------ */
+
+const LOGIN_BUNDLE_FORMAT = 'claude-multi-login-bundle';
+const LOGIN_BUNDLE_VERSION = 1;
+
+// Accepts the storage object from an existing login export:
+// { origin, localStorage: { key: string } }. Returns null when unusable.
+function sanitizeImportedStorage(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const source = raw.localStorage;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+  const entries = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (!key || key.length > 200) continue;
+    let str = null;
+    if (typeof value === 'string') str = value.slice(0, 20000);
+    else if (value !== null && value !== undefined) { try { str = JSON.stringify(value).slice(0, 20000); } catch { str = null; } }
+    if (str === null) continue;
+    entries[key] = str;
+    if (Object.keys(entries).length >= 100) break;
+  }
+  if (!Object.keys(entries).length) return null;
+  return { origin: typeof raw.origin === 'string' ? raw.origin.slice(0, 200) : '', localStorage: entries };
+}
+
+// Creates and registers an account using the existing account keys only
+// (id, name, color, service); its isolated partition follows the existing
+// `persist:claude-account-<id>` scheme.
+function createAccountRecord(name, service) {
+  const number = state.nextNumber++;
+  const serviceId = typeof service === 'string' && SERVICES[service] ? service : state.lastService;
+  const account = {
+    id: crypto.randomUUID(),
+    name,
+    color: ACCOUNT_COLORS[(number - 1) % ACCOUNT_COLORS.length],
+    service: normalizeService(serviceId),
+  };
+  state.lastService = account.service;
+  state.accounts.push(account);
+  return account;
+}
+
+async function setPartitionCookies(account, cookies) {
+  const ses = session.fromPartition(partitionFor(account));
+  let imported = 0;
+  for (const cookie of cookies) {
+    try {
+      const details = {
+        url: cookieUrl(cookie),
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain,
+        path: cookie.path || '/',
+        secure: Boolean(cookie.secure),
+        httpOnly: Boolean(cookie.httpOnly),
+        sameSite: normalizeSameSite(cookie.sameSite),
+      };
+      if (!cookie.session && Number.isFinite(cookie.expirationDate)) details.expirationDate = cookie.expirationDate;
+      await ses.cookies.set(details);
+      imported += 1;
+    } catch (error) {
+      console.error('Cookie import failed:', cookie.name, error.message);
+    }
+  }
+  return imported;
+}
+
+// Writes saved localStorage entries into an account's page (used after a mass
+// import for sites like DeepSeek whose login lives in storage.userToken).
+async function restoreStorageOnPage(account, storage) {
+  const entries = storage?.localStorage;
+  if (!entries || !Object.keys(entries).length) return false;
+  if (SMOKE) return true;
+  const service = serviceFor(account);
+  const view = ensureView(account);
+  if (!view) return false;
+  const wc = view.webContents;
+  const setEntries = () => evalInPage(wc, `(() => {
+    try {
+      const domains = ${JSON.stringify(service.domains)};
+      const host = location.hostname.toLowerCase();
+      if (!domains.some((d) => host === d || host.endsWith('.' + d))) return false;
+      const entries = ${JSON.stringify(entries)};
+      for (const [k, v] of Object.entries(entries)) localStorage.setItem(k, String(v));
+      return true;
+    } catch { return false; }
+  })()`, 8000);
+  try {
+    let stored = false;
+    if (!wc.isLoading() && isServiceUrl(wc.getURL(), account.service)) {
+      try { stored = await setEntries(); } catch { stored = false; }
+    }
+    if (!stored) {
+      await loadUrlWithTimeout(wc, service.url, 30000);
+      stored = await setEntries();
+    }
+    if (stored) {
+      try { await loadUrlWithTimeout(wc, service.url, 30000); } catch { wc.reload(); }
+    }
+    return stored;
+  } catch {
+    return false;
+  }
+}
+
+// Mass Export: writes one JSON file containing the existing login payload for
+// each selected account (or every account when ids is empty). Each entry uses
+// the unchanged single-login keys: format, version, service, exportedAt,
+// accountName, cookies[], storage.
+async function massExportAccounts(ids, filePath) {
+  const wanted = Array.isArray(ids) && ids.length ? new Set(ids) : null;
+  const accounts = state.accounts.filter((a) => !wanted || wanted.has(a.id));
+  if (!accounts.length) return { ok: false, error: wanted ? 'No saved accounts match the selection.' : 'No accounts to export yet.' };
+
+  const payloads = [];
+  const skipped = [];
+  for (const account of accounts) {
+    const collected = await collectAccountLogin(account);
+    if (!collected.ok) {
+      skipped.push({ id: account.id, name: account.name, reason: collected.error });
+      continue;
+    }
+    payloads.push(collected.payload);
+  }
+  if (!payloads.length) {
+    return { ok: false, error: 'None of the selected accounts have login tokens yet. Sign in to them first.', skipped, total: accounts.length };
+  }
+
+  let target = typeof filePath === 'string' && filePath ? filePath : null;
+  if (!target) {
+    const result = await dialog.showSaveDialog(win || undefined, {
+      title: 'Mass export logins',
+      defaultPath: `model-multi-logins-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: 'Login bundle (JSON)', extensions: ['json'] }],
+    });
+    if (result.canceled || !result.filePath) return { canceled: true };
+    target = result.filePath;
+  }
+
+  const bundle = {
+    format: LOGIN_BUNDLE_FORMAT,
+    version: LOGIN_BUNDLE_VERSION,
+    exportedAt: new Date().toISOString(),
+    accounts: payloads,
+  };
+  try {
+    fs.writeFileSync(target, JSON.stringify(bundle, null, 2), 'utf8');
+  } catch (error) {
+    return { ok: false, error: `Could not write the file: ${error.message}` };
+  }
+  return { ok: true, path: target, exported: payloads.length, skipped, total: accounts.length };
+}
+
+// Reads a mass bundle ({ accounts: [...] }) or a single existing login export.
+function readLoginBundle(text) {
+  const raw = String(text || '').replace(/^\uFEFF/, '').trim();
+  if (!raw) return { error: 'That file is empty.' };
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch (error) {
+    return { error: `Could not read the bundle: ${error.message}` };
+  }
+  if (Array.isArray(payload)) return { entries: payload.filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry)) };
+  if (payload && typeof payload === 'object') {
+    if (Array.isArray(payload.accounts)) return { entries: payload.accounts.filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry)) };
+    if (payload.format === LOGIN_FORMAT || Array.isArray(payload.cookies)) return { entries: [payload] };
+  }
+  return { error: 'That file is not a login bundle. Pick a file created by Mass Export or Export login.' };
+}
+
+// Mass Import: creates a new isolated account for every login in the bundle
+// and restores its cookies (and localStorage when present). Existing accounts
+// are never modified or overwritten.
+async function massImportAccounts(filePath) {
+  let source = typeof filePath === 'string' && filePath ? filePath : null;
+  if (!source) {
+    const result = await dialog.showOpenDialog(win || undefined, {
+      title: 'Mass import logins',
+      properties: ['openFile'],
+      filters: [{ name: 'Login bundle or login export (JSON)', extensions: ['json'] }],
+    });
+    if (result.canceled || !result.filePaths?.length) return { canceled: true };
+    source = result.filePaths[0];
+  }
+  let rawText;
+  try {
+    rawText = fs.readFileSync(source, 'utf8');
+  } catch (error) {
+    return { ok: false, error: `Could not read the file: ${error.message}` };
+  }
+  const bundle = readLoginBundle(rawText);
+  if (bundle.error) return { ok: false, error: bundle.error };
+  if (!bundle.entries.length) return { ok: false, error: 'No account logins were found in that bundle.' };
+
+  const failed = [];
+  const takenNames = new Set(state.accounts.map((a) => a.name));
+  const uniqueName = (base) => {
+    let name = base;
+    let n = 2;
+    while (takenNames.has(name)) { name = `${base} (${n})`; n += 1; }
+    takenNames.add(name);
+    return name;
+  };
+
+  const plan = [];
+  for (const entry of bundle.entries) {
+    // Same rule as single import: exports without a `service` field are Claude.
+    const serviceId = typeof entry.service === 'string' && SERVICES[entry.service] ? entry.service : 'claude';
+    const service = SERVICES[serviceId];
+    const rawCookies = Array.isArray(entry.cookies) ? entry.cookies : [];
+    const cookies = rawCookies
+      .map((raw) => {
+        const normalized = normalizeImportedCookie(raw);
+        if (!normalized) return null;
+        return isServiceDomain(normalized.domain, serviceId) ? normalized : null;
+      })
+      .filter(Boolean);
+    if (!cookies.length) {
+      failed.push({ accountName: String(entry.accountName || 'Account').slice(0, 80), error: `No ${service.label} login cookies in this entry.` });
+      continue;
+    }
+    const storage = sanitizeImportedStorage(entry.storage);
+    plan.push({ name: uniqueName(cleanName(entry.accountName) || service.label), serviceId, cookies, storage });
+  }
+  if (!plan.length) return { ok: false, error: 'No usable logins were found in that bundle.', failed };
+
+  const created = [];
+  for (const item of plan) {
+    const account = createAccountRecord(item.name, item.serviceId);
+    const count = await setPartitionCookies(account, item.cookies);
+    if (!count) {
+      const index = state.accounts.findIndex((a) => a.id === account.id);
+      if (index !== -1) state.accounts.splice(index, 1);
+      failed.push({ accountName: item.name, error: 'None of the cookies could be imported.' });
+      continue;
+    }
+    created.push({ account, item, count });
+  }
+  if (!created.length) return { ok: false, error: 'None of the logins could be imported.', failed };
+
+  // Imported accounts are appended without switching away from the current
+  // account or closing the Home view that started the import.
+  saveState();
+  for (const { account, item } of created) {
+    if (item.storage) {
+      try { await restoreStorageOnPage(account, item.storage); } catch { /* best effort */ }
+    }
+  }
+  broadcastState();
+  buildMenu();
+
+  return {
+    ok: true,
+    path: source,
+    total: bundle.entries.length,
+    failed,
+    imported: created.map(({ account, item, count }) => ({
+      id: account.id,
+      name: account.name,
+      service: item.serviceId,
+      serviceLabel: SERVICES[item.serviceId].label,
+      cookieCount: count,
+      storageKeys: item.storage ? Object.keys(item.storage.localStorage).length : 0,
+    })),
+  };
 }
 
 async function exportActiveLoginFromMenu() {
@@ -3988,6 +4360,7 @@ function registerIpc() {
   handle('usage:sparkline', (options) => usageTracker.sparkline(options || {}));
   handle('usage:by-account', (options) => usageTracker.byAccount(options || {}));
   handle('usage:recent', (options) => usageTracker.recent(options || {}));
+  handle('usage:overview', () => usageOverview());
   handle('routing:get', () => routingSnapshot());
   handle('routing:select', (options) => {
     const pick = routeBestAccount(options && typeof options === 'object' ? options : {});
@@ -4130,6 +4503,9 @@ function registerIpc() {
   ipcMain.handle('accounts:export-login', (_event, id) => exportAccountLogin(id));
   ipcMain.handle('accounts:import-login', (_event, id) => importAccountLogin(id));
   ipcMain.handle('accounts:import-browser-storage', (_event, id, text) => applyBrowserStorage(id, text));
+  ipcMain.handle('accounts:copy-token', (_event, id) => copyAccountToken(id));
+  ipcMain.handle('accounts:mass-export', (_event, ids, filePath) => massExportAccounts(ids, filePath));
+  ipcMain.handle('accounts:mass-import', (_event, filePath) => massImportAccounts(filePath));
   ipcMain.handle('handoff:get', () => handoffSnapshot());
   ipcMain.handle('handoff:set', (_event, config) => setHandoffSettings(config));
   ipcMain.handle('handoff:run', (_event, id) => runHandoff(id || state.activeId, { automatic: false, phrase: 'manual handoff' }));
@@ -4840,12 +5216,78 @@ function runSmokeTest() {
         health: document.querySelector('#home .home-health')?.textContent || '',
         summary: document.querySelector('#home .home-summary')?.textContent || '',
         routeNext: [...document.querySelectorAll('#home button')].some((b) => b.textContent === 'Route next'),
+        buttons: [...document.querySelectorAll('#home button')].map((b) => b.textContent),
       })`);
       smokeLog('home ui', homeUi);
       ok = ok && homeUi.open && homeUi.cards === 1 && homeUi.routeNext
-        && /routing:/.test(homeUi.summary) && /quota/.test(homeUi.health);
+        && /routing:/.test(homeUi.summary) && /quota/.test(homeUi.health)
+        && ['Copy Token', 'Mass export all', 'Mass import', 'Select all'].every((label) => homeUi.buttons.includes(label));
       ok = ok && attachedViews.size === 0;
       if (capture) await captureShell('home-view');
+      await win.webContents.executeJavaScript("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      ok = ok && await win.webContents.executeJavaScript("document.getElementById('home').hidden === true") && attachedViews.has(state.activeId);
+
+      // Copy Token copies the token stored under the existing format keys
+      // (here the claude.ai sessionKey cookie written earlier in the smoke run).
+      clipboard.writeText('before-copy');
+      const copied = await copyAccountToken(state.accounts[0].id);
+      ok = ok && copied.ok === true && copied.kind === 'cookie' && copied.key === 'sessionKey'
+        && (await clipboard.readText()) === 'ns-export-token';
+
+      // Mass export writes the unchanged single-login keys per account; mass
+      // import creates new isolated accounts from the bundle and restores
+      // their cookies without touching existing accounts.
+      const bundleFile = path.join(SMOKE_DIR, 'smoke-login-bundle.json');
+      const countBeforeBundle = state.accounts.length;
+      const bundleExport = await massExportAccounts([state.accounts[0].id], bundleFile);
+      const bundleRaw = JSON.parse(fs.readFileSync(bundleFile, 'utf8'));
+      const bundleEntry = bundleRaw.accounts?.[0] || {};
+      ok = ok && bundleExport.ok === true && bundleExport.exported === 1
+        && bundleRaw.format === LOGIN_BUNDLE_FORMAT && Array.isArray(bundleRaw.accounts)
+        && bundleEntry.format === LOGIN_FORMAT && bundleEntry.version === LOGIN_VERSION
+        && bundleEntry.service === 'claude' && bundleEntry.accountName === state.accounts[0].name
+        && typeof bundleEntry.exportedAt === 'string'
+        && Array.isArray(bundleEntry.cookies)
+        && bundleEntry.cookies.some((c) => c.name === 'sessionKey' && c.value === 'ns-export-token');
+      const bundleImport = await massImportAccounts(bundleFile);
+      const importedAccount = state.accounts.find((a) => a.id === bundleImport.imported?.[0]?.id);
+      const importedCookies = importedAccount
+        ? await session.fromPartition(partitionFor(importedAccount)).cookies.get({ url: 'https://claude.ai/', name: 'sessionKey' })
+        : [];
+      ok = ok && bundleImport.ok === true && bundleImport.imported?.length === 1
+        && state.accounts.length === countBeforeBundle + 1
+        && importedAccount && importedAccount.name !== state.accounts[0].name && importedAccount.service === 'claude'
+        && Object.keys(importedAccount).sort().join(',') === 'color,id,name,service'
+        && importedCookies.length === 1 && importedCookies[0].value === 'ns-export-token';
+
+      // Usage overview merges aggregate totals, per-account rows, events and
+      // burn-rate warnings in the shape the usage view renders.
+      const overview = usageOverview();
+      ok = ok && Boolean(overview) && !overview.error
+        && typeof overview.summary?.requests === 'number'
+        && Array.isArray(overview.byAccount) && Array.isArray(overview.warnings) && Array.isArray(overview.recent);
+      smokeLog('copy token, mass bundle and usage overview ok', copied, bundleExport.exported, bundleImport.imported?.length, overview?.warnings?.length);
+
+      // Usage view: a web-session event for the first account shows up in the
+      // per-account table, the recent events table and the top-bar counter.
+      recordWebUsage(state.accounts[0], { inputText: 'hello '.repeat(400), outputText: 'reply '.repeat(600), request: true });
+      await win.webContents.executeJavaScript("document.getElementById('topbar-usage').click()");
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      const usageUi = await win.webContents.executeJavaScript(`({
+        open: !document.getElementById('home').hidden,
+        title: document.querySelector('#home h2')?.textContent || '',
+        stats: document.querySelectorAll('#home .usage-stats > div').length,
+        tables: document.querySelectorAll('#home .usage-table').length,
+        accountRows: document.querySelectorAll('#home .usage-table')[0]?.querySelectorAll('tbody tr').length || 0,
+        hasAccount: (document.querySelector('#home')?.textContent || '').includes(${JSON.stringify(state.accounts[0].name)}),
+        counter: document.getElementById('topbar-usage').textContent,
+      })`);
+      smokeLog('usage ui', usageUi);
+      ok = ok && usageUi.open && /Usage, last 24 hours/.test(usageUi.title) && usageUi.stats >= 8
+        && usageUi.tables === 2 && usageUi.accountRows >= 1 && usageUi.hasAccount
+        && usageUi.counter !== '0k' && attachedViews.size === 0;
+      if (capture) await captureShell('usage-view');
       await win.webContents.executeJavaScript("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
       await new Promise((resolve) => setTimeout(resolve, 250));
       ok = ok && await win.webContents.executeJavaScript("document.getElementById('home').hidden === true") && attachedViews.has(state.activeId);

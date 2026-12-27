@@ -32,21 +32,96 @@
             "health-aware",
             "quota-aware",
             "random"
-          ]
+          ],
+          "description": "How web-session accounts are chosen when routing or handing off."
         },
         "stickyLimit": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Round-robin: consecutive picks on one account before rotating. 0 or 1 rotates every request."
         },
         "healthThresholds": {
           "type": "object",
           "properties": {
             "nearLimitPct": {
-              "type": "number"
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 100,
+              "description": "Local usage estimate above which an account is marked near-limit."
             },
             "cooldownSeconds": {
-              "type": "integer"
+              "type": "number",
+              "minimum": 0,
+              "description": "Default breaker backoff before the first retry."
+            },
+            "failureThreshold": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Consecutive failed requests that open the circuit breaker."
             }
+          }
+        },
+        "circuitBreaker": {
+          "type": "object",
+          "properties": {
+            "failureThreshold": { "type": "integer", "minimum": 1 },
+            "baseCooldownSeconds": { "type": "number", "minimum": 0 },
+            "maxCooldownSeconds": { "type": "number", "minimum": 0 }
+          }
+        },
+        "pacing": {
+          "type": "object",
+          "properties": {
+            "requestsPerMinute": { "type": "number", "minimum": 0 },
+            "minIntervalMs": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "groups": {
+          "type": "object",
+          "properties": {
+            "include": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Only route to accounts in these groups (order = priority for fill-first). Empty = all groups."
+            },
+            "exclude": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "preferredServices": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Website ids in preference order, e.g. claude then deepseek."
+        }
+      }
+    },
+    "quota": {
+      "type": "object",
+      "properties": {
+        "estimatedTokensPerAccount": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Local token budget used for the quota meter and quota-aware strategy."
+        },
+        "windowHours": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "handoff": {
+      "type": "object",
+      "properties": {
+        "autoSwitch": { "type": "boolean" },
+        "autoSend": { "type": "boolean" },
+        "summarizer": {
+          "type": "object",
+          "properties": {
+            "engine": { "enum": ["web", "api", "local"] },
+            "profileId": { "type": "string" },
+            "model": { "type": "string" }
           }
         }
       }
@@ -75,7 +150,11 @@
             "type": "string"
           },
           "pacing": {
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "requestsPerMinute": { "type": "number", "minimum": 0 },
+              "minIntervalMs": { "type": "integer", "minimum": 0 }
+            }
           }
         }
       }

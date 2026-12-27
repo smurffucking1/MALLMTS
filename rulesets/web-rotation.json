@@ -1,0 +1,51 @@
+{
+  "version": "1.0.0",
+  "id": "web-rotation",
+  "description": "Web-session pool: round-robin with sticky bursts, pacing, circuit breaker and group targeting.",
+  "strategy": {
+    "type": "round-robin",
+    "stickyLimit": 3,
+    "healthThresholds": {
+      "nearLimitPct": 85,
+      "cooldownSeconds": 60,
+      "failureThreshold": 3
+    },
+    "circuitBreaker": {
+      "failureThreshold": 3,
+      "baseCooldownSeconds": 60,
+      "maxCooldownSeconds": 1800
+    },
+    "pacing": {
+      "requestsPerMinute": 20,
+      "minIntervalMs": 1500
+    },
+    "groups": {
+      "include": [],
+      "exclude": []
+    },
+    "preferredServices": [
+      "claude",
+      "deepseek",
+      "chatgpt"
+    ]
+  },
+  "quota": {
+    "estimatedTokensPerAccount": 150000,
+    "windowHours": 24
+  },
+  "providers": [
+    {
+      "provider": "openai",
+      "models": [
+        "gpt-4o-mini"
+      ],
+      "apiKeyEnv": "OPENAI_API_KEY"
+    }
+  ],
+  "pricing": {
+    "gpt-4o-mini": {
+      "inputPer1M": 0.15,
+      "outputPer1M": 0.6
+    }
+  }
+}

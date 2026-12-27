@@ -44,13 +44,21 @@ class UsageTracker {
     fs.renameSync(tmp, this.storePath);
   }
 
-  // sinceMs is an epoch timestamp; the last-hour rates ignore it.
-  summary({ sinceMs = 0 } = {}) {
-    const out = { inputTokens: 0, outputTokens: 0, costUsd: 0, requests: 0, requestsLastHour: 0, requestsPerMin: 0, costPerMin: 0 };
+  // sinceMs is an epoch timestamp; the last-hour rates ignore it. Pass
+  // accountId to aggregate a single web account instead of everything.
+  summary({ sinceMs = 0, accountId = '' } = {}) {
+    const out = { inputTokens: 0, outputTokens: 0, costUsd: 0, requests: 0, requestsLastHour: 0, requestsPerMin: 0, costPerMin: 0, tokensPerMin: 0 };
     const hourAgo = Date.now() - HOUR;
+    const filter = typeof accountId === 'string' && accountId ? accountId : '';
     let hourCost = 0;
+    let hourTokens = 0;
     for (const e of this.events) {
-      if (e.ts >= hourAgo) { out.requestsLastHour += 1; hourCost += e.costUsd; }
+      if (filter && e.accountId !== filter) continue;
+      if (e.ts >= hourAgo) {
+        out.requestsLastHour += 1;
+        hourCost += e.costUsd;
+        hourTokens += e.inputTokens + e.outputTokens;
+      }
       if (e.ts < sinceMs) continue;
       out.requests += 1;
       out.inputTokens += e.inputTokens;
@@ -59,6 +67,51 @@ class UsageTracker {
     }
     out.requestsPerMin = out.requestsLastHour / 60;
     out.costPerMin = hourCost / 60;
+    out.tokensPerMin = hourTokens / 60;
+    return out;
+  }
+
+  // Per-account aggregate for events that carry accountId (web sessions and
+  // API calls made on behalf of a web account).
+  byAccount({ sinceMs = 0 } = {}) {
+    const hourAgo = Date.now() - HOUR;
+    const map = new Map();
+    for (const e of this.events) {
+      if (!e.accountId) continue;
+      let row = map.get(e.accountId);
+      if (!row) {
+        row = { accountId: e.accountId, requests: 0, requestsLastHour: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, lastAt: 0 };
+        map.set(e.accountId, row);
+      }
+      if (e.ts >= hourAgo) row.requestsLastHour += 1;
+      if (e.ts > row.lastAt) row.lastAt = e.ts;
+      if (e.ts < sinceMs) continue;
+      row.requests += 1;
+      row.inputTokens += e.inputTokens;
+      row.outputTokens += e.outputTokens;
+      row.costUsd += e.costUsd;
+    }
+    return [...map.values()].sort((a, b) => b.requests - a.requests || a.accountId.localeCompare(b.accountId));
+  }
+
+  // Total tokens for one account since an epoch timestamp (quota windows).
+  tokensSince(accountId, sinceMs = 0) {
+    let total = 0;
+    for (const e of this.events) {
+      if (e.accountId === accountId && e.ts >= sinceMs) total += e.inputTokens + e.outputTokens;
+    }
+    return total;
+  }
+
+  // Newest events first, optionally for one account.
+  recent({ limit = 50, accountId = '' } = {}) {
+    const count = Math.min(1000, Math.max(1, Math.floor(num(limit) || 50)));
+    const out = [];
+    for (let i = this.events.length - 1; i >= 0 && out.length < count; i -= 1) {
+      const e = this.events[i];
+      if (accountId && e.accountId !== accountId) continue;
+      out.push({ ...e });
+    }
     return out;
   }
 

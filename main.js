@@ -13,6 +13,7 @@ const accountGroups = require('./src/accounts-groups');
 const UsageTracker = require('./src/usage/tracker');
 const ChatHistory = require('./src/chat/history');
 const { streamChat } = require('./src/chat/openai');
+const { AccountRouter, STRATEGIES: STRATEGY_TYPES } = require('./src/routing/engine');
 
 const providerStore = createStore({
   dir: () => app.getPath('userData'), safeStorage,
@@ -20,6 +21,7 @@ const providerStore = createStore({
 });
 let usageTracker = null; // created once userData is final
 let chatHistory = null;
+let router = null; // web-account router, created once userData is final
 const busyChats = new Set();
 
 // Key from Settings / environment, else the older summariser key for api.openai.com.
@@ -86,6 +88,92 @@ function recordUsage({ provider, model, usage, source }) {
     return null;
   }
 }
+
+/* ------------------------------------------------------------------------ */
+/* Web-account routing (rulesets + health)                                  */
+/* ------------------------------------------------------------------------ */
+
+const estimateTokens = (text) => Math.max(0, Math.ceil(String(text || '').length / 4));
+
+// Context passed to the pure routing engine: groups, local usage tokens in
+// the active ruleset's quota window and the existing limit-lock map.
+function routingContext(extra = {}) {
+  const rs = rulesets.getActive();
+  const hours = Number.isFinite(rs?.quota?.windowHours) && rs.quota.windowHours > 0 ? rs.quota.windowHours : 24;
+  const since = Date.now() - hours * 3600000;
+  const usageTokens = {};
+  if (usageTracker) {
+    for (const event of usageTracker.events) {
+      if (!event.accountId || event.ts < since) continue;
+      usageTokens[event.accountId] = (usageTokens[event.accountId] || 0) + event.inputTokens + event.outputTokens;
+    }
+  }
+  return {
+    groups: accountGroups.all(),
+    usageTokens,
+    isLimited: (id) => limitedAccounts.has(id),
+    ...extra,
+  };
+}
+
+function routingSnapshot() {
+  const rs = rulesets.getActive();
+  if (!router) return { rulesetId: rs?.id || null, strategy: rs?.strategy?.type || 'fill-first', accounts: [] };
+  return { ...router.snapshot(state.accounts, rs, routingContext()), strategy: rs?.strategy?.type || 'fill-first' };
+}
+
+function broadcastRouting() {
+  if (shellAlive()) win.webContents.send('routing:update', routingSnapshot());
+}
+
+// Selects the next account according to the active ruleset. With
+// { activate: true } (the default) it also opens that account.
+function routeBestAccount(options = {}) {
+  if (!router) return { account: null, reason: 'router-unavailable' };
+  refreshExpiredLimits();
+  const exclude = Array.isArray(options.exclude) ? options.exclude : [];
+  const pick = router.select(state.accounts, rulesets.getActive(), routingContext({ exclude }));
+  if (pick.account && options.activate !== false) activateAccount(pick.account.id);
+  return pick;
+}
+
+// A ruleset may pin handoff switches; when it does not, the saved UI toggle wins.
+function effectiveHandoffSetting(key) {
+  const rs = rulesets.getActive();
+  const override = rs?.handoff && typeof rs.handoff[key] === 'boolean' ? rs.handoff[key] : null;
+  return override === null ? Boolean(state.handoff[key]) : override;
+}
+
+// Local usage accounting for web-session activity (requests, limit hits and
+// estimated tokens). Never throws into the caller.
+function recordWebUsage(account, { inputText = '', outputText = '', source = 'web', request = false, success = true } = {}) {
+  if (!account) return null;
+  let event = null;
+  try {
+    if (usageTracker) {
+      event = usageTracker.record({
+        provider: account.service || 'unknown',
+        model: 'web-session',
+        accountId: account.id,
+        inputTokens: estimateTokens(inputText),
+        outputTokens: estimateTokens(outputText),
+        costUsd: 0,
+        source,
+      });
+      if (shellAlive()) win.webContents.send('usage:record', event);
+    }
+    if (router) {
+      if (request) router.noteRequest(account.id);
+      if (success === false) router.noteFailure(account.id);
+      else if (request) router.noteSuccess(account.id);
+    }
+    broadcastRouting();
+  } catch (error) {
+    console.error('Could not record web usage:', error.message);
+  }
+  return event;
+}
+
 const DEFAULT_PREFS = { hideSnow: true, startMaximized: false, openAtLogin: false };
 
 // Chat sites that can be added as profiles. `domains` are the cookie domains
@@ -974,6 +1062,7 @@ function publicState() {
 
 function broadcastState() {
   if (shellAlive()) win.webContents.send('state:update', publicState());
+  broadcastRouting();
 }
 
 function sendStatus(id, patch) {
@@ -1376,6 +1465,7 @@ async function removeAccount(id) {
   limitedAccounts.delete(id);
   handledLimitAccounts.delete(id);
   usageProbesInFlight.delete(id);
+  if (router) { router.reset(id); router.setDisabled(id, false); }
   if (state.ai.profileId === id) state.ai.profileId = '';
 
   // Remove any saved brief route for this account.
@@ -2937,6 +3027,7 @@ function refreshExpiredLimits(now = Date.now()) {
     if (!Number.isFinite(resetMs) || resetMs > now) continue;
     limitedAccounts.delete(id);
     handledLimitAccounts.delete(id);
+    if (router) router.clearLimit(id);
     const account = state.accounts.find((a) => a.id === id);
     if (account) {
       emitHandoffEvent({
@@ -2952,6 +3043,7 @@ function refreshExpiredLimits(now = Date.now()) {
     }
     changed = true;
   }
+  if (changed) broadcastRouting();
   return changed;
 }
 
@@ -3215,6 +3307,8 @@ function clearAllLimitFlags() {
   const ids = [...new Set([...limitedAccounts.keys(), ...handledLimitAccounts])];
   limitedAccounts.clear();
   handledLimitAccounts.clear();
+  if (router) router.reset();
+  broadcastRouting();
   for (const id of ids) {
     const account = state.accounts.find((a) => a.id === id);
     if (account) {
@@ -3269,12 +3363,17 @@ function markAccountLimited(account, phrase, resetAt = '') {
   const nextReset = resetAt || previous?.resetAt || '';
   const changed = !previous || (phrase && previous.phrase !== phrase) || (resetAt && resetAt !== previous?.resetAt);
   limitedAccounts.set(account.id, { at: previous?.at || new Date().toISOString(), phrase: phrase || previous?.phrase || '', resetAt: nextReset });
+  // The router keeps the lock too, so selected strategies skip this account
+  // even before the next page probe.
+  if (router) router.noteLimit(account.id, { phrase: phrase || previous?.phrase || '', resetAt: nextReset });
+  broadcastRouting();
   return changed;
 }
 
 function clearAccountLimited(account) {
   const wasLimited = limitedAccounts.delete(account.id);
   const wasHandled = handledLimitAccounts.delete(account.id);
+  if (router) router.clearLimit(account.id);
   if (wasLimited || wasHandled) {
     emitHandoffEvent({
       type: 'cleared',
@@ -3283,6 +3382,7 @@ function clearAccountLimited(account) {
       message: `${account.name} is no longer showing a usage limit.`,
     });
   }
+  if (wasLimited || wasHandled) broadcastRouting();
 }
 
 async function handleUsageProbe(account, result) {
@@ -3294,6 +3394,9 @@ async function handleUsageProbe(account, result) {
 
   const isNew = markAccountLimited(account, result.phrase, result.resetAt);
   if (isNew) {
+    // One local history entry per limit episode (no tokens spent, but a
+    // request-shaped event so per-account counters show it).
+    recordWebUsage(account, { source: 'limit', request: false, success: false });
     emitHandoffEvent({
       type: 'limited',
       accountId: account.id,
@@ -3393,20 +3496,26 @@ async function waitForComposer(view, timeoutMs = 20000) {
   return false;
 }
 
+// Chooses the handoff target using the active ruleset's routing strategy
+// (fill-first, round-robin, health-aware, quota-aware, random). Accounts that
+// are already limited, cooling down, disabled, outside the ruleset's groups
+// or excluded by the caller are skipped. If the chosen account is already open
+// on its chat site, its page is probed first so a stale lock is caught.
 async function pickNextAvailableAccount(fromId, tried) {
   refreshExpiredLimits();
   const accounts = state.accounts;
-  const start = accounts.findIndex((a) => a.id === fromId);
-  if (start === -1) return null;
+  if (!accounts.length) return null;
+  if (!router) {
+    const start = accounts.findIndex((a) => a.id === fromId);
+    if (start === -1) return null;
+    return accounts[(start + 1) % accounts.length] || null;
+  }
 
-  for (let step = 1; step < accounts.length; step += 1) {
-    const candidate = accounts[(start + step) % accounts.length];
-    if (!candidate || candidate.id === fromId || tried.has(candidate.id)) continue;
-    if (limitedAccounts.has(candidate.id)) {
-      const resetAt = limitedAccounts.get(candidate.id)?.resetAt;
-      tried.add(candidate.id);
-      continue;
-    }
+  const excluded = new Set([fromId, ...tried]);
+  for (let attempt = 0; attempt < accounts.length; attempt += 1) {
+    const pick = router.select(accounts, rulesets.getActive(), routingContext({ exclude: [...excluded] }));
+    const candidate = pick.account;
+    if (!candidate) return null;
 
     // If the candidate is already open on its chat site, make sure it still has usage.
     const view = views.get(candidate.id);
@@ -3416,6 +3525,7 @@ async function pickNextAvailableAccount(fromId, tried) {
         markAccountLimited(candidate, probe.phrase, probe.resetAt);
         handledLimitAccounts.add(candidate.id);
         tried.add(candidate.id);
+        excluded.add(candidate.id);
         continue;
       }
     }
@@ -3876,14 +3986,42 @@ function registerIpc() {
   handle('usage:record', (event) => usageTracker.record(event));
   handle('usage:summary', (options) => usageTracker.summary(options || {}));
   handle('usage:sparkline', (options) => usageTracker.sparkline(options || {}));
+  handle('usage:by-account', (options) => usageTracker.byAccount(options || {}));
+  handle('usage:recent', (options) => usageTracker.recent(options || {}));
+  handle('routing:get', () => routingSnapshot());
+  handle('routing:select', (options) => {
+    const pick = routeBestAccount(options && typeof options === 'object' ? options : {});
+    broadcastRouting();
+    return pick;
+  });
+  handle('routing:set-disabled', (id, disabled) => {
+    if (!router) return routingSnapshot();
+    if (!state.accounts.some((a) => a.id === id)) throw new Error('Account not found');
+    router.setDisabled(id, Boolean(disabled));
+    broadcastRouting();
+    return routingSnapshot();
+  });
+  handle('routing:reset', (id) => {
+    if (router) router.reset(typeof id === 'string' && id ? id : undefined);
+    if (typeof id === 'string' && id && limitedAccounts.has(id)) {
+      const account = state.accounts.find((a) => a.id === id);
+      if (account) clearAccountLimited(account);
+    }
+    broadcastRouting();
+    return routingSnapshot();
+  });
   const rulesetList = () => ({
     activeId: rulesets.getActive()?.id || null,
     rulesets: rulesets.loadAll().map(({ file, id, ruleset, valid, errors }) => ({ file: path.basename(file), id, ruleset, valid, errors })),
   });
   handle('rulesets:list', rulesetList);
   handle('rulesets:getActive', () => rulesets.getActive());
-  handle('rulesets:setActive', (id) => ({ ok: true, ruleset: rulesets.setActive(id) }));
-  handle('rulesets:save', (id, ruleset) => rulesets.save(id, ruleset));
+  handle('rulesets:setActive', (id) => ({ ok: true, ruleset: rulesets.setActive(id), routing: routingSnapshot() }));
+  handle('rulesets:save', (id, ruleset) => {
+    const result = rulesets.save(id, ruleset);
+    broadcastRouting();
+    return result;
+  });
   handle('providers:save', (id, input) => ({ ok: true, id: providerStore.save(id, input) }));
   handle('providers:remove', (id) => {
     providerStore.remove(id);
@@ -4278,8 +4416,29 @@ function runSmokeTest() {
       ok = ok && !handoffSnapshot().limited.some((item) => item.id === lockAccount.id);
       markAccountLimited(lockAccount, 'usage limit', '');
       ok = ok && handoffSnapshot().limited.length >= 1;
+
+      // Routing engine is wired to the same limit locks: the locked account is
+      // skipped, other accounts are selected per the active ruleset, routing
+      // can be disabled per account and the snapshot reports health.
+      const routeSnap = routingSnapshot();
+      ok = ok && routeSnap.accounts.length === state.accounts.length
+        && routeSnap.accounts.find((r) => r.id === lockAccount.id)?.health === 'rate-limited'
+        && routeSnap.rateLimited >= 1
+        && STRATEGY_TYPES.includes(routeSnap.strategy);
+      const firstPick = routeBestAccount({ activate: false });
+      const secondPick = routeBestAccount({ activate: false, exclude: [firstPick.account?.id] });
+      ok = ok && firstPick.account && firstPick.account.id !== lockAccount.id
+        && secondPick.account && secondPick.account.id !== lockAccount.id && secondPick.account.id !== firstPick.account.id;
+      router.setDisabled(firstPick.account.id, true);
+      ok = ok && routingSnapshot().accounts.find((r) => r.id === firstPick.account.id)?.health === 'disabled'
+        && routeBestAccount({ activate: false, exclude: [firstPick.account.id] }).account?.id === secondPick.account.id;
+      router.setDisabled(firstPick.account.id, false);
+      ok = ok && rulesets.loadAll().every((entry) => entry.valid);
+      smokeLog('routing engine ok', routeSnap.strategy, firstPick.account?.name, secondPick.account?.name);
+
       clearAllLimitFlags();
       ok = ok && handoffSnapshot().limited.length === 0;
+      ok = ok && routingSnapshot().accounts.find((r) => r.id === lockAccount.id)?.health !== 'rate-limited';
 
       state.handoff.history.unshift({
         at: new Date().toISOString(), fromAccountId: lockAccount.id, fromAccountName: lockAccount.name,
@@ -4670,6 +4829,26 @@ function runSmokeTest() {
       await win.webContents.executeJavaScript("document.querySelector('.tools-close')?.click()");
       await new Promise((resolve) => setTimeout(resolve, 250));
       ok = ok && attachedViews.has(state.activeId);
+
+      // Home is a temporary shell view over the page area: it shows routing
+      // health per card, detaches the native view and closes with Escape.
+      await win.webContents.executeJavaScript("document.getElementById('topbar-home').click()");
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      const homeUi = await win.webContents.executeJavaScript(`({
+        open: !document.getElementById('home').hidden,
+        cards: document.querySelectorAll('#home .home-card').length,
+        health: document.querySelector('#home .home-health')?.textContent || '',
+        summary: document.querySelector('#home .home-summary')?.textContent || '',
+        routeNext: [...document.querySelectorAll('#home button')].some((b) => b.textContent === 'Route next'),
+      })`);
+      smokeLog('home ui', homeUi);
+      ok = ok && homeUi.open && homeUi.cards === 1 && homeUi.routeNext
+        && /routing:/.test(homeUi.summary) && /quota/.test(homeUi.health);
+      ok = ok && attachedViews.size === 0;
+      if (capture) await captureShell('home-view');
+      await win.webContents.executeJavaScript("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      ok = ok && await win.webContents.executeJavaScript("document.getElementById('home').hidden === true") && attachedViews.has(state.activeId);
       if (capture) win.hide();
     } catch (error) {
       console.error('SMOKE ERROR', error);
@@ -4712,6 +4891,7 @@ if (!gotLock) {
     accountGroups.configure(path.join(app.getPath('userData'), 'account-groups.json'));
     usageTracker = new UsageTracker(path.join(app.getPath('userData'), 'usage.json'));
     chatHistory = new ChatHistory(path.join(app.getPath('userData'), 'chat-history.json'));
+    router = new AccountRouter({ persistPath: path.join(app.getPath('userData'), 'router-state.json') });
     registerIpc();
     buildMenu();
     bringUpUi();

@@ -13,6 +13,7 @@
   let page = 0;
   let group = '';
   let groups = {}; // accountId -> group name
+  let routing = null; // latest routing snapshot from the main process
   let synthetic = []; // in memory only: never saved, opened or routed
   const selected = new Set();
   let grid; let pager; let summary; let groupSelect; let bulk;
@@ -46,13 +47,36 @@
     }));
   }
 
+  // Routing health from the main process, keyed by account id.
+  const routeRow = (id) => {
+    const row = routing && Array.isArray(routing.accounts) ? routing.accounts.find((r) => r.id === id) : null;
+    return row || null;
+  };
+
+  // Card CSS classes stay coarse (ready / limited / near-limit / disabled /
+  // error); the label shows the finer routing state.
   function healthOf(account) {
     if (account.synthetic) return account.health;
     if ((statuses.get(account.id) || {}).error) return 'error';
+    const row = routeRow(account.id);
+    if (row) {
+      if (row.health === 'disabled') return 'disabled';
+      if (row.health === 'rate-limited') return 'limited';
+      if (row.health === 'near-limit') return 'near-limit';
+      if (limitedAccounts.has(account.id)) return 'limited';
+      return 'ready';
+    }
     return limitedAccounts.has(account.id) ? 'limited' : 'ready';
   }
 
-  const HEALTH_LABEL = { ready: 'No limit seen', limited: 'Usage limit reached', error: 'Could not load' };
+  const HEALTH_LABEL = {
+    ready: 'Available',
+    'near-limit': 'Near limit',
+    limited: 'Rate limited',
+    disabled: 'Disabled',
+    error: 'Could not load',
+  };
+  const ROUTE_STATE_LABEL = { available: 'Available', 'near-limit': 'Near limit', 'rate-limited': 'Rate limited', disabled: 'Disabled' };
 
   function card(account) {
     const svc = serviceMeta(account);
@@ -68,7 +92,15 @@
     const badge = el('span', 'home-badge', svc.label);
     node.append(avatar, name, badge);
     if (groupOf(account)) node.append(el('p', '', `Group: ${groupOf(account)}`));
-    node.append(el('p', 'home-health', HEALTH_LABEL[state_]));
+    const row = account.synthetic ? null : routeRow(account.id);
+    const detail = [];
+    if (row) {
+      detail.push(`${row.usagePct || 0}% of quota`);
+      if (row.limitResetAt) detail.push(`resets ${new Date(row.limitResetAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`);
+      if (row.requestsLastHour) detail.push(`${row.requestsLastHour} req/h`);
+      if (row.pacing) detail.push('pacing');
+    }
+    node.append(el('p', 'home-health', row ? `${ROUTE_STATE_LABEL[row.health] || row.health} · ${detail.join(' · ')}` : HEALTH_LABEL[state_]));
 
     if (account.synthetic) {
       node.append(el('p', 'home-synthetic', 'SYNTHETIC'));
@@ -87,6 +119,21 @@
       button('Open', () => api.activateAccount(account.id), 'btn btn-primary'),
       button('Export login', () => exportLoginWithNotice(account.id)),
     );
+    if (row) {
+      const disabled = row.health === 'disabled';
+      actions.append(button(disabled ? 'Enable routing' : 'Disable routing', async () => {
+        const snapshot = await api.routingSetDisabled(account.id, !disabled);
+        if (snapshot && !snapshot.error) routing = snapshot;
+        drawGrid();
+      }));
+      if (row.health === 'rate-limited' || row.failures > 0) {
+        actions.append(button('Reset cooldown', async () => {
+          const snapshot = await api.routingReset(account.id);
+          if (snapshot && !snapshot.error) routing = snapshot;
+          drawGrid();
+        }));
+      }
+    }
     node.prepend(pick);
     node.append(actions);
     return node;
@@ -118,8 +165,12 @@
       .sort((x, y) => serviceMeta(x).label.localeCompare(serviceMeta(y).label));
     const pages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
     page = Math.min(page, pages - 1);
-    const limited = state.accounts.filter((a) => limitedAccounts.has(a.id)).length;
-    summary.textContent = `${plural(state.accounts.length, 'account')}, ${limited} at a usage limit`
+    const limitRows = (routing?.accounts || []).filter((r) => r.health === 'rate-limited' || limitedAccounts.has(r.id)).length;
+    const limited = Math.max(limitedAccounts.size, limitRows);
+    const strategy = routing?.strategy ? ` · routing: ${routing.strategy}` : '';
+    summary.textContent = `${plural(state.accounts.length, 'account')}, ${limited} rate-limited`
+      + (routing && Number.isFinite(routing.available) ? `, ${routing.available} available` : '')
+      + `${strategy}${routing?.rulesetId ? ` (${routing.rulesetId})` : ''}`
       + (synthetic.length ? `, plus ${synthetic.length} synthetic` : '');
 
     grid.replaceChildren(...matches.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map(card));
@@ -162,6 +213,13 @@
       select('Website', [['', 'All websites'], ...availableServices().map((s) => [s.id, s.label])], service, (v) => { service = v; }),
       groupSelect,
       select('Status', [['', 'Any status'], ...Object.entries(HEALTH_LABEL)], health, (v) => { health = v; }),
+      button('Route next', async () => {
+        const pick = await api.routingSelect({});
+        if (pick?.error) { summary.textContent = `Routing failed: ${pick.error}`; return; }
+        if (!pick?.account) { summary.textContent = 'No routable account right now (all rate-limited, disabled, cooling down or outside the ruleset groups).'; return; }
+        const reason = pick.reason ? ` (${pick.reason})` : '';
+        summary.textContent = `Routed to “${pick.account.name}” with ${pick.strategy}${reason}.`;
+      }),
       button('Add account', () => openAdd(), 'btn btn-primary'),
       select('Synthetic test accounts', [['0', 'No test rows'], ['100', '100 test rows'], ['500', '500 test rows']],
         String(synthetic.length), (v) => { synthetic = makeSynthetic(Number(v)); }),
@@ -190,6 +248,9 @@
     drawGrid();
     api.groupsGet().then((result) => {
       if (!result.error) { groups = result; drawGrid(); }
+    });
+    api.routingGet().then((snapshot) => {
+      if (snapshot && !snapshot.error) { routing = snapshot; if (view === 'home') drawGrid(); }
     });
   }
 
@@ -243,6 +304,11 @@
   api.onState(refresh);
   api.onStatus(refresh);
   api.onHandoff(refresh);
+  api.onRouting((snapshot) => {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    routing = snapshot;
+    if (view === 'home') drawGrid();
+  });
 
   // Home is the launch screen once there is at least one account.
   api.getState().then((initial) => {

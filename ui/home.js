@@ -122,7 +122,8 @@
     });
     const actions = el('div', 'home-card-actions');
     actions.append(
-      button('Open', () => api.activateAccount(account.id), 'btn btn-primary'),
+      button('Open', () => openAccount(account.id), 'btn btn-primary'),
+      button('Web page', () => openAccount(account.id, 'web')),
       button('Copy Token', async () => {
         const result = await api.copyToken(account.id);
         if (result?.ok) setNotice(`Copied ${result.label} for “${account.name}” to the clipboard.`);
@@ -336,7 +337,17 @@
     entry.button.addEventListener('click', () => show(view === name ? null : name));
   }
 
-  window.shellViews = { register, current: () => view };
+  window.shellViews = {
+    register,
+    current: () => view,
+    // Opens (or switches to) a registered temporary view. Used by the chat
+    // layer when an account is opened on the custom surface.
+    open: (name) => {
+      if (!views[name]) return;
+      if (view !== name) show(name);
+      else views[name].refresh?.();
+    },
+  };
   register('home', { button: document.getElementById('topbar-home'), build: buildHome, refresh: drawGrid });
   register('history', { button: document.getElementById('topbar-history'), build: buildHistory });
 

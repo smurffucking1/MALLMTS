@@ -315,7 +315,7 @@ function renderAccount(account) {
   main.className = 'account-main';
   main.title = `${account.name} — ${svc.label}`;
   if (account.id === state.activeId) main.setAttribute('aria-current', 'page');
-  main.addEventListener('click', () => api.activateAccount(account.id));
+  main.addEventListener('click', () => openAccount(account.id));
 
   const avatar = document.createElement('span');
   avatar.className = 'avatar';
@@ -667,6 +667,29 @@ function openNotice(title, message) {
     hideCancel: true,
     onConfirm() {},
   });
+}
+
+/* ------------------------------------------------------------------------ */
+/* Opening accounts (custom chat layer by default, provider page on request) */
+/* ------------------------------------------------------------------------ */
+
+function defaultSurface() {
+  return state.prefs?.defaultSurface === 'web' ? 'web' : 'chat';
+}
+
+// Opens an account on the chosen surface. 'chat' keeps the page offscreen and
+// shows the OpenCode-style chat view bound to this account; 'web' shows the
+// provider's own page (the classic flow).
+async function openAccount(id, surface) {
+  const mode = surface || defaultSurface();
+  if (mode === 'chat' && window.chatLayer?.openForAccount) {
+    // Open the chat shell view first so the provider page never flashes, then
+    // make the account active in the background.
+    await window.chatLayer.openForAccount(id);
+    await api.activateAccount(id, { background: true });
+    return;
+  }
+  await api.activateAccount(id, { surface: 'web' });
 }
 
 /* ------------------------------------------------------------------------ */

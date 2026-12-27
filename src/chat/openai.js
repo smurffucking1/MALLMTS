@@ -2,7 +2,7 @@
 // Streaming adapter for OpenAI-compatible /chat/completions endpoints.
 const IDLE_TIMEOUT_MS = 120000;
 
-async function streamChat({ base, headers, secret, model, messages, onText }) {
+async function streamChat({ base, headers, secret, model, messages, effort, onText }) {
   const controller = new AbortController();
   let timer;
   const touch = () => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), IDLE_TIMEOUT_MS); };
@@ -15,12 +15,18 @@ async function streamChat({ base, headers, secret, model, messages, onText }) {
   try {
     touch();
     const body = { model, messages, stream: true };
+    // Optional thinking/effort pill: only sent when chosen (not for "auto").
+    if (effort) body.reasoning_effort = effort;
     let response = await post({ ...body, stream_options: { include_usage: true } });
     if (response.status === 400) {
-      // Some compatible servers reject stream_options; retry without it.
+      // Some compatible servers reject stream_options or reasoning_effort;
+      // retry once without the rejected extra.
       const detail = await response.text();
-      if (!detail.includes('stream_options')) throw new Error(`400: ${scrub(detail).slice(0, 300)}`);
-      response = await post(body);
+      const dropEffort = Boolean(effort) && /reasoning/i.test(detail);
+      if (!detail.includes('stream_options') && !dropEffort) throw new Error(`400: ${scrub(detail).slice(0, 300)}`);
+      const retry = { model, messages, stream: true };
+      if (effort && !dropEffort) retry.reasoning_effort = effort;
+      response = await post(retry);
     }
     if (!response.ok) throw new Error(`${response.status}: ${scrub(await response.text()).slice(0, 300)}`);
 

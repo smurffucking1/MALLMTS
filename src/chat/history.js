@@ -1,10 +1,13 @@
 'use strict';
-// Persistent API chat history (chat-history.json).
+// Persistent chat history (chat-history.json) shared by API-key chat and the
+// custom web-session chat layer. Existing session/message keys are unchanged;
+// engine/account fields are additive and optional so older files keep loading.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
 const UNTITLED = 'New chat';
+const text = (value, max = 120) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined);
 
 class ChatHistory {
   constructor(storePath) {
@@ -26,8 +29,25 @@ class ChatHistory {
     fs.renameSync(tmp, this.storePath);
   }
 
-  createSession({ workspace = 'default', title = UNTITLED } = {}) {
-    const session = { id: crypto.randomUUID(), workspace, title, createdAt: new Date().toISOString(), messages: [] };
+  // Optional extra fields describe where a new chat lives (web account or API
+  // provider); they are only written when supplied.
+  createSession({ workspace = 'default', title = UNTITLED, engine, accountId, accountName, service, provider, model } = {}) {
+    const session = {
+      id: crypto.randomUUID(),
+      workspace: text(workspace, 60) || 'default',
+      title: text(title, 120) || UNTITLED,
+      createdAt: new Date().toISOString(),
+      messages: [],
+    };
+    if (engine === 'web' || engine === 'api') session.engine = engine;
+    const extras = {
+      accountId: text(accountId, 80),
+      accountName: text(accountName, 120),
+      service: text(service, 40),
+      provider: text(provider, 80),
+      model: text(model, 120),
+    };
+    for (const [key, value] of Object.entries(extras)) if (value) session[key] = value;
     this.sessions.unshift(session);
     this.save();
     return session;
@@ -46,11 +66,15 @@ class ChatHistory {
 
   all() { return this.sessions; }
 
+  // Matches titles, message text and string metadata (account name, provider,
+  // model) so chats can be found by the account or model they used.
   search(query) {
     const needle = String(query || '').trim().toLowerCase();
     if (!needle) return this.sessions;
-    return this.sessions.filter((s) => s.title.toLowerCase().includes(needle)
-      || s.messages.some((m) => m.content.toLowerCase().includes(needle)));
+    return this.sessions.filter((s) => String(s.title || '').toLowerCase().includes(needle)
+      || (s.workspace && s.workspace !== 'default' && String(s.workspace).toLowerCase().includes(needle))
+      || s.messages.some((m) => String(m.content || '').toLowerCase().includes(needle)
+        || Object.values(m.meta || {}).some((value) => typeof value === 'string' && value.toLowerCase().includes(needle))));
   }
 
   byWorkspace(ws) { return this.sessions.filter((s) => s.workspace === ws); }

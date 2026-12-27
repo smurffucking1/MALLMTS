@@ -13,6 +13,7 @@ const accountGroups = require('./src/accounts-groups');
 const UsageTracker = require('./src/usage/tracker');
 const ChatHistory = require('./src/chat/history');
 const { streamChat } = require('./src/chat/openai');
+const { WebChatTurn } = require('./src/chat/web-session');
 const { AccountRouter, STRATEGIES: STRATEGY_TYPES } = require('./src/routing/engine');
 
 const providerStore = createStore({
@@ -45,28 +46,40 @@ function chatProviders() {
   });
 }
 
-async function sendChat({ sessionId, provider, model, prompt } = {}) {
+const THINKING_LEVELS = ['auto', 'quick', 'balanced', 'deep'];
+// Thinking/effort pill values for API chat ("auto" sends nothing extra).
+const EFFORT_BY_THINKING = { quick: 'low', balanced: 'medium', deep: 'high' };
+
+async function sendChat({ sessionId, provider, model, prompt, thinking = 'auto' } = {}) {
   const text = String(prompt || '').trim();
   if (!text || !model) return { ok: false, error: 'Choose a model and type a message' };
   if (!chatHistory.get(sessionId)) return { ok: false, error: 'Chat session not found' };
   if (busyChats.has(sessionId)) return { ok: false, error: 'This chat is still replying' };
   const request = chatRequest(provider); // throws before anything is saved
   if (request.format !== 'openai') return { ok: false, error: `${provider} is not supported in API chat yet` };
+  const think = THINKING_LEVELS.includes(thinking) ? thinking : 'auto';
+  const effort = EFFORT_BY_THINKING[think] || '';
 
   const emit = (channel, payload) => { if (shellAlive()) win.webContents.send(channel, { sessionId, ...payload }); };
   const record = (usage) => (usage ? recordUsage({ provider, model, usage, source: 'chat' }) : null);
   busyChats.add(sessionId);
   try {
-    const session = chatHistory.append(sessionId, { role: 'user', content: text });
-    const messages = session.messages.filter((m) => m.content).map(({ role, content }) => ({ role, content }));
-    const reply = await streamChat({ ...request, model, messages, onText: (delta) => emit('chat:chunk', { text: delta }) });
+    const session = chatHistory.append(sessionId, {
+      role: 'user', content: text, meta: { engine: 'api', provider, model, thinking: think },
+    });
+    // Only real turns go back to the API: status cards from the web-chat
+    // layer in the same session are skipped.
+    const messages = session.messages
+      .filter((m) => m.content && (m.role === 'user' || m.role === 'assistant'))
+      .map(({ role, content }) => ({ role, content }));
+    const reply = await streamChat({ ...request, model, messages, effort, onText: (delta) => emit('chat:chunk', { text: delta }) });
     record(reply.usage);
-    chatHistory.append(sessionId, { role: 'assistant', content: reply.text, meta: { provider, model } });
+    chatHistory.append(sessionId, { role: 'assistant', content: reply.text, meta: { engine: 'api', provider, model, thinking: think } });
     emit('chat:done', { ok: true, usage: reply.usage });
     return { ok: true };
   } catch (error) {
     record(error.usage);
-    chatHistory.append(sessionId, { role: 'assistant', content: error.partial || '', meta: { provider, model, error: error.message } });
+    chatHistory.append(sessionId, { role: 'assistant', content: error.partial || '', meta: { engine: 'api', provider, model, thinking: think, error: error.message } });
     emit('chat:done', { ok: false, error: error.message });
     return { ok: false, error: error.message };
   } finally {
@@ -87,6 +100,353 @@ function recordUsage({ provider, model, usage, source }) {
     console.error('Could not record usage:', error.message);
     return null;
   }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Custom web-session chat layer                                            */
+/*                                                                          */
+/* The OpenCode-style chat view lives in the shell. Its composer types into */
+/* an account's normal isolated WebContentsView, which runs offscreen while */
+/* the shell view is open (showActiveView detaches it from the window).     */
+/* Replies are read back from the page conversation and streamed to the UI. */
+/* ------------------------------------------------------------------------ */
+
+const webChatBusy = new Map(); // accountId -> { sessionId, cancelled }
+const WEB_CHAT_FALLBACKS = 3; // attempts per prompt when accounts are rate-limited
+
+function webChatStopSelector(account) {
+  const def = SUMMARY_TARGETS[serviceFor(account).id] || {};
+  return [def.stop, SUMMARY_STOP_FALLBACK].filter(Boolean).join(', ');
+}
+
+// Accounts the chat layer can drive, with their routing health for the
+// provider/account pill.
+function webChatTargets() {
+  const rows = new Map();
+  if (router) {
+    for (const row of router.snapshot(state.accounts, rulesets.getActive(), routingContext()).accounts || []) rows.set(row.id, row);
+  }
+  return {
+    activeId: state.activeId,
+    accounts: state.accounts.map((account) => {
+      const service = serviceFor(account);
+      const row = rows.get(account.id);
+      return {
+        id: account.id,
+        name: account.name,
+        service: service.id,
+        serviceLabel: service.label,
+        color: account.color,
+        health: row?.health || (limitedAccounts.has(account.id) ? 'rate-limited' : 'available'),
+        limited: limitedAccounts.has(account.id),
+      };
+    }),
+  };
+}
+
+async function clickStopForView(view, selector) {
+  if (!view || view.webContents.isDestroyed()) return false;
+  try {
+    return Boolean(await evalInPage(view.webContents, `(() => {
+      const items = [...document.querySelectorAll(${JSON.stringify(selector)})];
+      const visible = items.find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      });
+      if (!visible) return false;
+      visible.click();
+      return true;
+    })()`, 4000));
+  } catch {
+    return false;
+  }
+}
+
+async function isViewStreaming(view, selector) {
+  if (!view || view.webContents.isDestroyed()) return false;
+  try {
+    return Boolean(await evalInPage(view.webContents, `(() => {
+      const items = [...document.querySelectorAll(${JSON.stringify(selector)})];
+      return items.some((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      });
+    })()`, 4000));
+  } catch {
+    return false;
+  }
+}
+
+// Makes sure the account's page is on its chat site and shows a composer.
+// The page keeps its own login/session; nothing is typed until this succeeds.
+async function prepareWebChatView(account, view, emit) {
+  const service = serviceFor(account);
+  const wc = view.webContents;
+  const target = summaryTarget(account);
+  emit('webchat:status', { status: 'preparing', accountId: account.id, accountName: account.name, label: `Opening the ${service.label} session for “${account.name}”…` });
+
+  const deadline = Date.now() + 45000;
+  let settled = false;
+  while (Date.now() < deadline && !wc.isDestroyed()) {
+    if (!wc.isLoading()) {
+      if (isServiceUrl(wc.getURL(), account.service)) { settled = true; break; }
+      // Nothing loaded yet (or some other page): open the provider's site.
+      await loadUrlWithTimeout(wc, target.newUrl, 30000);
+      if (!wc.isDestroyed() && !wc.isLoading() && isServiceUrl(wc.getURL(), account.service)) { settled = true; break; }
+    }
+    await sleep(400);
+  }
+  if (wc.isDestroyed()) return { ok: false, error: `The ${service.label} page for “${account.name}” was closed.` };
+  if (!settled) return { ok: false, error: `Could not open the ${service.label} page for “${account.name}”. Check your connection and try again.` };
+
+  const remaining = Math.max(5000, deadline - Date.now());
+  if (await waitForComposer(view, remaining)) return { ok: true, service };
+
+  // The composer may be missing because the page is still booting or was left
+  // on another page of the site. A fresh chat URL is the one safe retry.
+  await loadUrlWithTimeout(wc, target.newUrl, 30000);
+  if (await waitForComposer(view, 15000)) return { ok: true, service };
+  return {
+    ok: false,
+    error: `Could not find the ${service.label} chat box for “${account.name}”. Open the web page and make sure this account is signed in.`,
+  };
+}
+
+function noteWebChatLimit(account, phrase = '', resetAt = '') {
+  const isNew = markAccountLimited(account, phrase, resetAt);
+  if (isNew) {
+    recordWebUsage(account, { source: 'limit', request: false, success: false });
+    emitHandoffEvent({
+      type: 'limited', accountId: account.id, accountName: account.name, phrase,
+      resetAt: limitedAccounts.get(account.id)?.resetAt || '',
+      message: `Usage limit detected on “${account.name}”.`,
+    });
+  }
+  return isNew;
+}
+
+// Next account for a usage-limit fallback, chosen by the active ruleset's
+// routing strategy while skipping every account already tried.
+function pickWebChatFallback(attempted) {
+  refreshExpiredLimits();
+  const skip = new Set(attempted);
+  const candidates = state.accounts.filter((a) => !skip.has(a.id));
+  if (!candidates.length) return null;
+  if (!router) return candidates.find((a) => !limitedAccounts.has(a.id)) || null;
+  const pick = router.select(candidates, rulesets.getActive(), routingContext({ exclude: [...skip] }));
+  return pick.account || null;
+}
+
+function isWebChatLimitText(text) {
+  const value = String(text || '');
+  return value.length < 600 && HANDOFF_LIMIT_REGEXES.some((re) => re.test(value));
+}
+
+// Saves a failed turn in the chat history so it survives restarts and the
+// chat view can offer Retry next to it.
+function appendWebChatError(sessionId, account, error, emit) {
+  const message = String(error || 'The web session did not answer.');
+  chatHistory.append(sessionId, {
+    role: 'assistant', content: '',
+    meta: { engine: 'web', provider: account.service, model: 'web-session', accountId: account.id, accountName: account.name, error: message },
+  });
+  emit('webchat:done', { ok: false, error: message, accountId: account.id, accountName: account.name });
+  return { ok: false, error: message, accountId: account.id, accountName: account.name };
+}
+
+// Sends a prompt through the chosen account's provider website. If the site
+// reports a usage limit, the account is locked in the router and the prompt is
+// automatically re-sent on the next account the active ruleset picks.
+async function sendWebChat({ sessionId, accountId, prompt, thinking = 'auto' } = {}) {
+  const text = String(prompt || '').trim();
+  if (!text) return { ok: false, error: 'Type a message first.' };
+  if (!chatHistory.get(sessionId)) return { ok: false, error: 'Chat session not found' };
+  if (busyChats.has(sessionId)) return { ok: false, error: 'This chat is still replying' };
+  const first = state.accounts.find((a) => a.id === accountId);
+  if (!first) return { ok: false, error: 'Pick an account for the web session.' };
+
+  const emit = (channel, payload) => { if (shellAlive()) win.webContents.send(channel, { sessionId, ...payload }); };
+  const think = THINKING_LEVELS.includes(thinking) ? thinking : 'auto';
+  busyChats.add(sessionId);
+  try {
+    chatHistory.append(sessionId, {
+      role: 'user', content: text,
+      meta: { engine: 'web', provider: first.service, accountId: first.id, accountName: first.name, thinking: think },
+    });
+
+    const attempted = new Set();
+    let current = first;
+
+    // Records a "Switched to ..." status card in history and returns the next
+    // account, or null when the ruleset has no other usable account.
+    const switchAway = (from, reason) => {
+      const next = pickWebChatFallback(attempted);
+      if (!next) return null;
+      chatHistory.append(sessionId, {
+        role: 'status',
+        content: `Switched to ${next.name} (${serviceFor(next).label}) — ${reason}`,
+        meta: { engine: 'web', kind: 'switch', fromAccountId: from.id, fromAccountName: from.name, accountId: next.id, accountName: next.name },
+      });
+      emit('webchat:status', {
+        status: 'switched', accountId: next.id, accountName: next.name,
+        label: `Switched to ${next.name} (${serviceFor(next).label}) — ${reason}`,
+      });
+      return next;
+    };
+
+    for (let attempt = 0; attempt < WEB_CHAT_FALLBACKS; attempt += 1) {
+      const account = current;
+      const service = serviceFor(account);
+      attempted.add(account.id);
+
+      if (limitedAccounts.has(account.id)) {
+        const next = switchAway(account, 'it is at a usage limit.');
+        if (next) { current = next; continue; }
+        return appendWebChatError(sessionId, account, `“${account.name}” is at its usage limit and no other account is available.`, emit);
+      }
+
+      const busy = webChatBusy.get(account.id);
+      if (busy) {
+        return appendWebChatError(sessionId, account, `“${account.name}” is already replying in another chat. Wait for it to finish or stop it first.`, emit);
+      }
+
+      let view;
+      try { view = ensureView(account); } catch (error) {
+        return appendWebChatError(sessionId, account, `Could not open the ${service.label} session: ${error.message}`, emit);
+      }
+      const ready = await prepareWebChatView(account, view, emit);
+      if (!ready.ok) return appendWebChatError(sessionId, account, ready.error, emit);
+
+      // A limit notice already on the page (or a lock this session missed).
+      let probe = { unknown: true };
+      try { probe = await probeUsage(view); } catch { /* page unreadable */ }
+      if (probe.limited) {
+        noteWebChatLimit(account, probe.phrase, probe.resetAt);
+        const next = switchAway(account, 'it hit its usage limit.');
+        if (next) { current = next; continue; }
+        const message = `Usage limit reached on “${account.name}”${probe.phrase ? ` (${probe.phrase})` : ''} and no other account is available.`;
+        return appendWebChatError(sessionId, account, message, emit);
+      }
+
+      const inserted = await insertTextIntoView(view, text);
+      if (!inserted.ok) return appendWebChatError(sessionId, account, inserted.message || 'Could not type into the chat box.', emit);
+
+      const control = { sessionId, accountId: account.id, cancelled: false };
+      webChatBusy.set(account.id, control);
+      const turnStart = Date.now();
+      // The page is detached from the window while the chat shell view is
+      // open; keep its timers at full speed so replies stream in normally.
+      try { view.webContents.setBackgroundThrottling(false); } catch { /* older Electron */ }
+      let turn;
+      try {
+        const stopSelector = webChatStopSelector(account);
+        const runner = new WebChatTurn({
+          readMessages: async () => {
+            const extracted = await extractConversation(view);
+            return extracted.error ? [] : extracted.messages;
+          },
+          isStreaming: () => isViewStreaming(view, stopSelector),
+          submit: async () => {
+            const result = await submitComposer(view);
+            return result.sent ? { ok: true } : {
+              ok: false,
+              error: 'The prompt was typed into the chat box but could not be sent. Open the web page and try again.',
+            };
+          },
+          isCancelled: () => control.cancelled,
+          // Shown outside the message list (banner/dialog) while no reply is visible.
+          probeNotice: async () => {
+            const notice = await probeUsage(view);
+            if (!notice.limited) return '';
+            return notice.phrase ? `${notice.phrase}${notice.resetAt ? ` (resets ${new Date(notice.resetAt).toLocaleString()})` : ''}` : 'usage limit';
+          },
+          onStatus: (status) => {
+            const labels = {
+              preparing: `Preparing the ${service.label} page…`,
+              sending: `Sending to ${service.label}…`,
+              waiting: `Waiting for ${service.label} to answer…`,
+              streaming: `${service.label} is replying…`,
+            };
+            if (labels[status]) emit('webchat:status', { status, accountId: account.id, accountName: account.name, label: labels[status] });
+          },
+          onText: (replyText) => emit('webchat:chunk', { text: replyText, accountId: account.id, accountName: account.name }),
+        });
+        emit('webchat:status', { status: 'sending', accountId: account.id, accountName: account.name, label: `Sending to ${service.label}…` });
+        turn = await runner.run();
+      } finally {
+        webChatBusy.delete(account.id);
+        try { view.webContents.setBackgroundThrottling(true); } catch { /* older Electron */ }
+      }
+
+      // The site answered with a usage-limit notice (as the reply text, or as
+      // a banner/dialog found by the probe) instead of a real answer.
+      if (turn.limit || (turn.ok && isWebChatLimitText(turn.text))) {
+        const notice = String(turn.text || 'usage limit');
+        noteWebChatLimit(account, notice.slice(0, 200), parseLimitReset(notice));
+        recordWebUsage(account, { inputText: text, outputText: notice, request: true, success: false });
+        const next = switchAway(account, 'it hit its usage limit.');
+        if (next) { current = next; continue; }
+        return appendWebChatError(sessionId, account, `Usage limit reached on “${account.name}”${notice.length <= 120 ? ` (${notice})` : ''} and no other account is available.`, emit);
+      }
+
+      if (turn.ok) {
+        const meta = {
+          engine: 'web', provider: account.service, model: 'web-session',
+          accountId: account.id, accountName: account.name, thinking: think,
+          elapsedMs: Date.now() - turnStart, tokens: estimateTokens(turn.text),
+        };
+        chatHistory.append(sessionId, { role: 'assistant', content: turn.text, meta });
+        recordWebUsage(account, { inputText: text, outputText: turn.text, request: true, success: true });
+        emit('webchat:done', { ok: true, meta, accountId: account.id, accountName: account.name });
+        return { ok: true, accountId: account.id, accountName: account.name };
+      }
+
+      if (turn.interrupted) {
+        // Stopped by the user or timed out: keep whatever reply arrived and
+        // flag it as interrupted so the chat view shows an Interrupted card
+        // with a Continue button.
+        const partial = turn.text || '';
+        const baseMeta = { engine: 'web', provider: account.service, model: 'web-session', accountId: account.id, accountName: account.name, thinking: think };
+        if (partial) {
+          chatHistory.append(sessionId, {
+            role: 'assistant', content: partial,
+            meta: { ...baseMeta, interrupted: true, reason: turn.reason || 'timeout', elapsedMs: Date.now() - turnStart, tokens: estimateTokens(partial), ...(turn.error ? { error: turn.error } : {}) },
+          });
+        } else {
+          chatHistory.append(sessionId, {
+            role: 'status',
+            content: turn.reason === 'stopped' ? 'Interrupted — stopped before a reply arrived.' : `Interrupted — ${turn.error || 'no reply arrived.'}`,
+            meta: { ...baseMeta, kind: 'interrupted' },
+          });
+        }
+        recordWebUsage(account, { inputText: text, outputText: partial, request: true, success: partial.length > 0 });
+        emit('webchat:done', { ok: false, interrupted: true, error: turn.error || '', accountId: account.id, accountName: account.name });
+        return { ok: false, interrupted: true, error: turn.error || '', accountId: account.id, accountName: account.name };
+      }
+
+      recordWebUsage(account, { inputText: text, outputText: turn.text || '', request: true, success: false });
+      return appendWebChatError(sessionId, account, turn.error || 'The web session did not answer.', emit);
+    }
+
+    // Every attempted account turned out to be limited.
+    return appendWebChatError(sessionId, current, 'Every account tried is at a usage limit right now.', emit);
+  } finally {
+    busyChats.delete(sessionId);
+  }
+}
+
+// Stop button: flags the running turn and asks the page to stop generating.
+async function stopWebChat(sessionId) {
+  let stopped = false;
+  for (const [accountId, control] of [...webChatBusy.entries()]) {
+    if (sessionId && control.sessionId !== sessionId) continue;
+    control.cancelled = true;
+    stopped = true;
+    const account = state.accounts.find((a) => a.id === accountId);
+    const view = views.get(accountId);
+    if (account && view) clickStopForView(view, webChatStopSelector(account)).catch(() => {});
+  }
+  return { ok: stopped };
 }
 
 /* ------------------------------------------------------------------------ */
@@ -133,7 +493,7 @@ function routeBestAccount(options = {}) {
   refreshExpiredLimits();
   const exclude = Array.isArray(options.exclude) ? options.exclude : [];
   const pick = router.select(state.accounts, rulesets.getActive(), routingContext({ exclude }));
-  if (pick.account && options.activate !== false) activateAccount(pick.account.id);
+  if (pick.account && options.activate !== false) openAccountForUser(pick.account.id);
   return pick;
 }
 
@@ -198,7 +558,9 @@ function usageOverview() {
   };
 }
 
-const DEFAULT_PREFS = { hideSnow: true, startMaximized: false, openAtLogin: false };
+// defaultSurface: what opening an account shows — the custom chat layer
+// ('chat', default) or the provider's own page ('web').
+const DEFAULT_PREFS = { hideSnow: true, startMaximized: false, openAtLogin: false, defaultSurface: 'chat' };
 
 // Chat sites that can be added as profiles. `domains` are the cookie domains
 // exported/imported for that site (and the hosts treated as the app itself).
@@ -831,8 +1193,9 @@ async function loadState() {
       state.theme = raw.theme;
     }
     for (const key of Object.keys(DEFAULT_PREFS)) {
-      if (typeof raw.prefs?.[key] === 'boolean') state.prefs = { ...DEFAULT_PREFS, ...state.prefs, [key]: raw.prefs[key] };
+      if (typeof DEFAULT_PREFS[key] === 'boolean' && typeof raw.prefs?.[key] === 'boolean') state.prefs = { ...DEFAULT_PREFS, ...state.prefs, [key]: raw.prefs[key] };
     }
+    state.prefs = { ...DEFAULT_PREFS, ...state.prefs, defaultSurface: raw.prefs?.defaultSurface === 'web' ? 'web' : 'chat' };
     if (raw.memory && typeof raw.memory === 'object') {
       if (typeof raw.memory.shared === 'string') state.memory.shared = raw.memory.shared.slice(0, 20000);
       if (raw.memory.accounts && typeof raw.memory.accounts === 'object') {
@@ -1074,6 +1437,7 @@ function publicState() {
     services: serviceList(),
     lastService: state.lastService,
     platform: process.platform,
+    prefs: { ...DEFAULT_PREFS, ...state.prefs },
     briefs: state.briefs,
     ai: {
       engine: state.ai.engine,
@@ -1435,7 +1799,7 @@ function addAccount(name, service) {
   return publicState();
 }
 
-function activateAccount(id) {
+function activateAccount(id, options) {
   const account = state.accounts.find((a) => a.id === id);
   if (!account) return publicState();
 
@@ -1443,12 +1807,31 @@ function activateAccount(id) {
   saveState();
   ensureView(account);
   // Opening an account closes Home / History / chat, including via Ctrl+1-9.
-  shellViewOpen = false;
-  if (shellAlive()) win.webContents.send('view:account-opened');
+  // `background: true` keeps the current shell view (the chat layer opens
+  // right after and the page runs offscreen behind it).
+  if (!options || options.background !== true) {
+    shellViewOpen = false;
+    if (shellAlive()) win.webContents.send('view:account-opened');
+  }
   showActiveView();
   broadcastState();
   buildMenu();
   return publicState();
+}
+
+// User-facing "open this account": uses the preferred surface — the custom
+// chat layer unless prefs.defaultSurface is 'web'. Chat opens by notifying
+// the renderer, which switches the shell view to the chat for this account.
+function openAccountForUser(id) {
+  const account = state.accounts.find((a) => a.id === id);
+  if (!account) return publicState();
+  if (state.prefs?.defaultSurface === 'web') return activateAccount(id, { surface: 'web' });
+  const next = activateAccount(id, { background: true });
+  // Keep the provider page offscreen while the renderer switches to chat.
+  shellViewOpen = true;
+  showActiveView();
+  if (shellAlive()) win.webContents.send('chat:open', { accountId: id });
+  return next;
 }
 
 function renameAccount(id, name) {
@@ -1528,7 +1911,7 @@ function cycleAccount(direction) {
   if (!state.accounts.length) return;
   const index = state.accounts.findIndex((a) => a.id === state.activeId);
   const next = state.accounts[(index + direction + state.accounts.length) % state.accounts.length];
-  activateAccount(next.id);
+  openAccountForUser(next.id);
 }
 
 function toggleSidebar() {
@@ -4238,7 +4621,7 @@ function buildMenu() {
     type: 'radio',
     checked: account.id === state.activeId,
     accelerator: index < 9 ? `CmdOrCtrl+${index + 1}` : undefined,
-    click: () => activateAccount(account.id),
+    click: () => openAccountForUser(account.id),
   }));
   if (!accountItems.length) accountItems.push({ label: 'No accounts yet', enabled: false });
 
@@ -4351,10 +4734,13 @@ function registerIpc() {
     return accountGroups.assign((Array.isArray(ids) ? ids : []).filter((id) => known.has(id)), name);
   });
   handle('chat:providers', () => chatProviders());
-  handle('chat:create', () => chatHistory.createSession());
+  handle('chat:create', (options) => chatHistory.createSession(options && typeof options === 'object' ? options : {}));
   handle('chat:send', (input) => sendChat(input));
   handle('chat:sessions', () => chatHistory.all());
   handle('chat:search', (query) => chatHistory.search(query));
+  handle('webchat:targets', () => webChatTargets());
+  handle('webchat:send', (input) => sendWebChat(input && typeof input === 'object' ? input : {}));
+  handle('webchat:stop', (sessionId) => stopWebChat(typeof sessionId === 'string' ? sessionId : ''));
   handle('usage:record', (event) => usageTracker.record(event));
   handle('usage:summary', (options) => usageTracker.summary(options || {}));
   handle('usage:sparkline', (options) => usageTracker.sparkline(options || {}));
@@ -4413,11 +4799,15 @@ function registerIpc() {
   });
   handle('prefs:save', (patch) => {
     state.prefs = { ...DEFAULT_PREFS, ...state.prefs };
-    for (const key of Object.keys(DEFAULT_PREFS)) if (typeof patch?.[key] === 'boolean') state.prefs[key] = patch[key];
+    for (const key of Object.keys(DEFAULT_PREFS)) {
+      if (typeof DEFAULT_PREFS[key] === 'boolean' && typeof patch?.[key] === 'boolean') state.prefs[key] = patch[key];
+    }
+    if (patch?.defaultSurface === 'chat' || patch?.defaultSurface === 'web') state.prefs.defaultSurface = patch.defaultSurface;
     if (typeof patch?.openAtLogin === 'boolean' && process.platform !== 'linux') {
       app.setLoginItemSettings({ openAtLogin: patch.openAtLogin, args: app.isPackaged ? [] : [app.getAppPath()] });
     }
     saveState();
+    broadcastState();
     return { ok: true };
   });
   handle('ui:popup-menu', (label, x, y) => {
@@ -4431,7 +4821,9 @@ function registerIpc() {
   ipcMain.handle('accounts:add', (_event, name, service) => addAccount(name, service));
   ipcMain.handle('accounts:rename', (_event, id, name) => renameAccount(id, name));
   ipcMain.handle('accounts:remove', (_event, id) => removeAccount(id));
-  ipcMain.handle('accounts:activate', (_event, id) => activateAccount(id));
+  // No options keeps the classic behaviour (show the provider page); the
+  // renderer passes { background: true } when it opens the custom chat layer.
+  ipcMain.handle('accounts:activate', (_event, id, options) => activateAccount(id, options && typeof options === 'object' ? options : { surface: 'web' }));
   ipcMain.handle('accounts:reload', (_event, id) => reloadAccount(id));
   ipcMain.handle('ui:modal-open', (_event, open) => setModalOpen(open));
   ipcMain.handle('ui:shell-view', (_event, open) => setShellView(open));
@@ -5291,6 +5683,114 @@ function runSmokeTest() {
       await win.webContents.executeJavaScript("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
       await new Promise((resolve) => setTimeout(resolve, 250));
       ok = ok && await win.webContents.executeJavaScript("document.getElementById('home').hidden === true") && attachedViews.has(state.activeId);
+
+      // Custom web-session chat layer: a temporary shell view (never a tab)
+      // that hides the provider page, groups history by account, renders
+      // markdown + status cards with action buttons and offers the web surface.
+      const chatAccount = state.accounts[0];
+      const demoSession = chatHistory.createSession({
+        engine: 'web', accountId: chatAccount.id, accountName: chatAccount.name, service: chatAccount.service,
+      });
+      chatHistory.append(demoSession.id, { role: 'user', content: 'Show me a quick example' });
+      chatHistory.append(demoSession.id, {
+        role: 'status', content: `Switched to ${state.accounts[1].name} (Claude) — it hit its usage limit.`,
+        meta: { engine: 'web', kind: 'switch', accountId: state.accounts[1].id, accountName: state.accounts[1].name },
+      });
+      chatHistory.append(demoSession.id, {
+        role: 'assistant',
+        content: '# Example\n\nHere is **bold** text and `inline` code:\n\n```js\nconst answer = 42;\n```\n\n- one\n- two',
+        meta: { engine: 'web', provider: chatAccount.service, model: 'web-session', accountId: chatAccount.id, accountName: chatAccount.name, elapsedMs: 1200, tokens: 96 },
+      });
+      chatHistory.append(demoSession.id, {
+        role: 'status', content: 'Interrupted — stopped before a reply arrived.',
+        meta: { engine: 'web', kind: 'interrupted', accountId: chatAccount.id, accountName: chatAccount.name },
+      });
+
+      // Opening an account uses the custom chat surface by default; a fresh
+      // conversation is shown until a grouped history entry is picked.
+      await win.webContents.executeJavaScript(`openAccount(${JSON.stringify(chatAccount.id)})`);
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      await win.webContents.executeJavaScript(`[...document.querySelectorAll('#chat-view .chat-session')].find((b) => b.textContent.includes('Show me a quick example'))?.click()`);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const chatUi = await win.webContents.executeJavaScript(`({
+        open: !document.getElementById('home').hidden,
+        hasView: Boolean(document.getElementById('chat-view')),
+        mode: document.querySelector('#chat-view select[aria-label="Chat mode"]')?.value || '',
+        accountOptions: [...(document.querySelector('#chat-view select[aria-label="Account"]')?.options || [])].map((o) => o.textContent),
+        accountValue: document.querySelector('#chat-view select[aria-label="Account"]')?.value || '',
+        thinking: [...(document.querySelector('#chat-view select[aria-label="Thinking / effort"]')?.options || [])].map((o) => o.textContent),
+        pills: [...document.querySelectorAll('#chat-view .chat-pill')].map((s) => s.getAttribute('aria-label')),
+        hiddenAccount: Boolean(document.querySelector('#chat-view select[aria-label="Account"]')?.closest('.chat-pill-wrap')?.hidden),
+        groups: [...document.querySelectorAll('#chat-view .chat-group-label')].map((n) => n.textContent),
+        sessions: [...document.querySelectorAll('#chat-view .chat-session-title')].map((n) => n.textContent),
+        messages: document.querySelectorAll('#chat-view .chat-msg').length,
+        cards: [...document.querySelectorAll('#chat-view .chat-card')].map((n) => n.textContent),
+        codeBlocks: document.querySelectorAll('#chat-view .chat-code pre').length,
+        actions: [...document.querySelectorAll('#chat-view .chat-action')].map((n) => n.textContent),
+        roles: [...document.querySelectorAll('#chat-view .chat-msg.assistant .chat-role')].map((n) => n.textContent),
+        hasWebButton: [...document.querySelectorAll('#chat-view button')].some((b) => b.textContent === 'Open web page'),
+        hasComposer: Boolean(document.querySelector('#chat-view .chat-composer textarea')),
+        usageChip: document.querySelector('#chat-view .chat-usage-chip')?.textContent || '',
+      })`);
+      smokeLog('chat ui', chatUi);
+      ok = ok && chatUi.open && chatUi.hasView && chatUi.mode === 'web'
+        && chatUi.accountOptions.some((label) => label.includes(chatAccount.name))
+        && chatUi.accountOptions.some((label) => label.includes(state.accounts[1].name))
+        && chatUi.accountValue === chatAccount.id
+        && chatUi.thinking.length === 4 && chatUi.hiddenAccount === false
+        && ['Chat mode', 'Account', 'Provider', 'Model', 'Web model', 'Thinking / effort'].every((label) => chatUi.pills.includes(label))
+        && chatUi.groups.some((label) => label.includes(chatAccount.name))
+        && chatUi.sessions.includes('Show me a quick example')
+        && chatUi.messages >= 2 && chatUi.cards.some((text) => /Switched to/.test(text))
+        && chatUi.cards.some((text) => /Interrupted/.test(text))
+        && chatUi.codeBlocks === 1
+        && ['Copy', 'Retry', 'Continue'].every((label) => chatUi.actions.includes(label))
+        && chatUi.roles.some((label) => label.includes(chatAccount.name) && label.includes('web session'))
+        && chatUi.hasWebButton && chatUi.hasComposer
+        && /24h .*tokens/.test(chatUi.usageChip) && attachedViews.size === 0;
+      if (capture) await captureShell('chat-view');
+
+      // Bad web-chat requests fail gracefully without touching the history.
+      const chatErrors = await win.webContents.executeJavaScript(`(async () => {
+        const empty = await window.claudeMulti.webchatSend({});
+        const missingAccount = await window.claudeMulti.webchatSend({ sessionId: ${JSON.stringify(demoSession.id)}, accountId: 'missing', prompt: 'Hello' });
+        return { empty, missingAccount };
+      })()`);
+      ok = ok && chatErrors.empty?.ok === false && /Type a message/.test(chatErrors.empty.error || '')
+        && chatErrors.missingAccount?.ok === false && /Pick an account/.test(chatErrors.missingAccount.error || '')
+        && chatHistory.get(demoSession.id).messages.length === 4;
+
+      // The provider's web page is still one click away ("Open web page").
+      await win.webContents.executeJavaScript("[...document.querySelectorAll('#chat-view button')].find((b) => b.textContent === 'Open web page')?.click()");
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      ok = ok && await win.webContents.executeJavaScript("document.getElementById('home').hidden === true")
+        && attachedViews.has(chatAccount.id) && !shellViewOpen;
+
+      // Main-side opens (menu, Ctrl+Tab, routing) ask the renderer to show the
+      // chat layer for the account instead of the raw provider page.
+      openAccountForUser(chatAccount.id);
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      const chatReopened = await win.webContents.executeJavaScript(`({
+        view: Boolean(document.getElementById('chat-view')),
+        open: !document.getElementById('home').hidden,
+        accountValue: document.querySelector('#chat-view select[aria-label="Account"]')?.value || '',
+        composer: Boolean(document.querySelector('#chat-view .chat-composer textarea')),
+      })`);
+      smokeLog('chat reopened', chatReopened);
+      ok = ok && chatReopened.view && chatReopened.open && chatReopened.composer
+        && chatReopened.accountValue === chatAccount.id && attachedViews.size === 0 && shellViewOpen;
+
+      // The default-surface preference can still send "Open" straight to the page.
+      await win.webContents.executeJavaScript("window.claudeMulti.prefsSave({ defaultSurface: 'web' })");
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await win.webContents.executeJavaScript(`openAccount(${JSON.stringify(chatAccount.id)})`);
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      ok = ok && state.prefs.defaultSurface === 'web'
+        && await win.webContents.executeJavaScript("document.getElementById('home').hidden === true")
+        && attachedViews.has(chatAccount.id) && !shellViewOpen;
+      await win.webContents.executeJavaScript("window.claudeMulti.prefsSave({ defaultSurface: 'chat' })");
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      ok = ok && state.prefs.defaultSurface === 'chat';
       if (capture) win.hide();
     } catch (error) {
       console.error('SMOKE ERROR', error);
